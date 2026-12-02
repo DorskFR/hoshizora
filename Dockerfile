@@ -12,8 +12,8 @@ COPY . .
 COPY --from=viewer /src/viewer/dist viewer/dist
 RUN cargo build --release -p hoshizora
 
-FROM alpine:3
-RUN apk upgrade --no-cache && apk add --no-cache ca-certificates git
+FROM ghcr.io/dorskfr/base-alpine:3.24@sha256:c1dea1d83bb3467df8b4bf10e51f5b9f289cfe14b7dfa54e66cb1f4c1fc81c8e
+RUN apk add --no-cache git
 COPY --from=build /src/target/release/hoshizora /usr/local/bin/hoshizora
 WORKDIR /work
 EXPOSE 7317 4318
