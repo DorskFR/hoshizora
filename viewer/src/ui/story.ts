@@ -1,5 +1,6 @@
 import { EDGE_COLORS, EFFECT_COLORS } from "../graph/colors";
 import type { GraphIndex } from "../graph/query";
+import { m } from "../paraglide/messages.js";
 import {
   type Arrow,
   BOX_H,
@@ -25,30 +26,30 @@ export const LANE_COLORS: Record<LaneKind, string> = {
   external: "#8d99ae",
 };
 
-const LANE_HINT: Record<LaneKind, string> = {
-  ui: "browser / UI",
-  service: "service",
-  worker: "worker / daemon",
-  queue: "queue",
-  database: "database",
-  external: "external",
+const LANE_HINT: Record<LaneKind, () => string> = {
+  ui: m.story_lane_hint_ui,
+  service: m.story_lane_hint_service,
+  worker: m.story_lane_hint_worker,
+  queue: m.story_lane_hint_queue,
+  database: m.story_lane_hint_database,
+  external: m.story_lane_hint_external,
 };
 
-const EFFECT_WORDS: Record<EffectKind, string> = {
-  network: "calls",
-  db_read: "reads",
-  db_write: "writes",
-  db_delete: "deletes rows of",
-  fs_read: "reads file",
-  fs_write: "writes file",
-  process: "runs",
-  spawn: "spawns",
-  join: "joins",
-  lock: "locks",
-  publish: "publishes",
-  subscribe: "subscribes",
-  sleep: "sleeps",
-  blocking: "blocks",
+const EFFECT_WORDS: Record<EffectKind, () => string> = {
+  network: m.story_effect_network,
+  db_read: m.story_effect_db_read,
+  db_write: m.story_effect_db_write,
+  db_delete: m.story_effect_db_delete,
+  fs_read: m.story_effect_fs_read,
+  fs_write: m.story_effect_fs_write,
+  process: m.story_effect_process,
+  spawn: m.story_effect_spawn,
+  join: m.story_effect_join,
+  lock: m.story_effect_lock,
+  publish: m.story_effect_publish,
+  subscribe: m.story_effect_subscribe,
+  sleep: m.story_effect_sleep,
+  blocking: m.story_effect_blocking,
 };
 
 function svg<K extends keyof SVGElementTagNameMap>(
@@ -64,7 +65,7 @@ function svg<K extends keyof SVGElementTagNameMap>(
 
 export function effectChip(e: Pick<Effect, "kind" | "target">): string {
   const target = e.target ? ` ${e.target}` : "";
-  return `${EFFECT_WORDS[e.kind]}${target}`;
+  return `${EFFECT_WORDS[e.kind]()}${target}`;
 }
 
 export interface StoryMeta {
@@ -104,7 +105,7 @@ export class StoryView {
     this.subEl = h("span", { class: "muted small" });
     this.noteEl = h("div", { class: "story-note", hidden: true });
     this.lanesEl = h("div", { class: "story-lanes" });
-    this.svgEl = svg("svg", { class: "story-svg", role: "img", "aria-label": "Story diagram" });
+    this.svgEl = svg("svg", { class: "story-svg", role: "img", "aria-label": m.story_diagram() });
     this.viewport = svg("g", {});
     this.svgEl.append(defs(), this.viewport);
     this.stage = h("div", { class: "story-stage" }, this.svgEl, this.lanesEl);
@@ -112,14 +113,14 @@ export class StoryView {
       h("button", { class: "ghost small", "aria-label": aria, title: aria, onclick: fn }, label);
     this.el = h(
       "section",
-      { class: "story", hidden: true, "aria-label": "Story" },
+      { class: "story", hidden: true, "aria-label": m.story_aria() },
       h(
         "header",
         { class: "story-head" },
         h(
           "div",
           { class: "story-title" },
-          h("span", { class: "eyebrow" }, "Story · what happens when this runs"),
+          h("span", { class: "eyebrow" }, m.story_eyebrow()),
           this.titleEl,
           this.subEl,
         ),
@@ -127,23 +128,27 @@ export class StoryView {
         h(
           "div",
           { class: "story-key small muted" },
-          h("span", null, h("i", { class: "key-line" }), "awaited"),
-          h("span", null, h("i", { class: "key-line dashed" }), "fire-and-forget"),
-          h("span", null, h("i", { class: "key-line faint" }), "guessed by name"),
+          h("span", null, h("i", { class: "key-line" }), m.story_key_awaited()),
+          h("span", null, h("i", { class: "key-line dashed" }), m.story_key_fire_and_forget()),
+          h("span", null, h("i", { class: "key-line faint" }), m.story_key_guessed()),
         ),
         h(
           "div",
           { class: "story-controls" },
-          zoomBtn("−", "Zoom out", () => this.zoomBy(1 / 1.25)),
-          zoomBtn("+", "Zoom in", () => this.zoomBy(1.25)),
-          zoomBtn("Fit", "Fit to screen", () => this.fit("all")),
-          zoomBtn("Show on map", "Highlight these steps in the 3D map", () => {
+          zoomBtn("−", m.story_zoom_out(), () => this.zoomBy(1 / 1.25)),
+          zoomBtn("+", m.story_zoom_in(), () => this.zoomBy(1.25)),
+          zoomBtn(m.story_fit(), m.story_fit_to_screen(), () => this.fit("all")),
+          zoomBtn(m.story_show_on_map(), m.story_show_on_map_title(), () => {
             if (this.story) this.cb.showOnMap(this.story);
           }),
           h(
             "button",
-            { class: "ghost small", "aria-label": "Close story", onclick: () => this.cb.close() },
-            "✕ Close",
+            {
+              class: "ghost small",
+              "aria-label": m.story_close_aria(),
+              onclick: () => this.cb.close(),
+            },
+            m.story_close(),
           ),
         ),
       ),
@@ -165,7 +170,7 @@ export class StoryView {
   showLoading(name: string): void {
     this.el.hidden = false;
     this.titleEl.textContent = name;
-    this.subEl.textContent = "loading…";
+    this.subEl.textContent = m.story_loading();
     this.noteEl.hidden = true;
     clear(this.viewport);
     clear(this.lanesEl);
@@ -187,17 +192,18 @@ export class StoryView {
     this.titleEl.textContent =
       root?.label ?? this.index.node(story.root)?.name ?? shortId(story.root);
     const helpers = story.steps.reduce((n, s) => n + s.folded.length, 0);
-    this.subEl.textContent = `${story.steps.length} steps across ${story.lanes.length} lanes${helpers ? ` · ${helpers} helpers folded` : ""}${story.truncated ? " · truncated" : ""} · click a step to read its code`;
+    this.subEl.textContent = [
+      m.story_sub_steps({ steps: story.steps.length, lanes: story.lanes.length }),
+      helpers ? m.story_sub_helpers({ count: helpers }) : "",
+      story.truncated ? m.story_sub_truncated() : "",
+      m.story_sub_click(),
+    ]
+      .filter(Boolean)
+      .join(" · ");
     const notes: string[] = [];
-    if (meta.approximate)
-      notes.push(
-        "Approximate: this server has no /api/story yet, so the story was condensed in the browser from the raw call flow.",
-      );
-    if (story.truncated) notes.push("Only the first steps are shown; the flow continues further.");
-    if (story.steps.length === 1)
-      notes.push(
-        "Nothing else could be resolved from here: its calls did not match indexed code (framework callbacks, dynamic dispatch). Its source is in the side panel.",
-      );
+    if (meta.approximate) notes.push(m.story_note_approximate());
+    if (story.truncated) notes.push(m.story_note_truncated());
+    if (story.steps.length === 1) notes.push(m.story_note_unresolved());
     this.noteEl.hidden = notes.length === 0;
     this.noteEl.className = "story-note";
     this.noteEl.textContent = notes.join(" ");
@@ -225,8 +231,7 @@ export class StoryView {
     if (!story.steps.length) {
       this.noteEl.hidden = false;
       this.noteEl.className = "story-note";
-      this.noteEl.textContent =
-        "Nothing to tell: no calls, requests or effects were found from here. Try an entrypoint from Flows.";
+      this.noteEl.textContent = m.story_note_empty();
       return;
     }
     const layout = layoutStory(story, this.expanded);
@@ -256,7 +261,7 @@ export class StoryView {
         { class: "lane-head", dataset: { lane: lane.id } },
         h("i", { style: { background: LANE_COLORS[lane.kind] } }),
         h("b", null, lane.label),
-        h("span", { class: "muted small" }, LANE_HINT[lane.kind]),
+        h("span", { class: "muted small" }, LANE_HINT[lane.kind]()),
       );
       header.title = lane.label;
       this.lanesEl.append(header);
@@ -293,7 +298,7 @@ export class StoryView {
       svg(
         "title",
         {},
-        `${a.link.kind}${a.link.label ? ` · ${a.link.label}` : ""}${a.link.detached ? " · not awaited" : ""} · ${a.link.confidence}`,
+        `${a.link.kind}${a.link.label ? ` · ${a.link.label}` : ""}${a.link.detached ? ` · ${m.story_not_awaited()}` : ""} · ${a.link.confidence}`,
       ),
     );
     arrows.append(path);
@@ -325,7 +330,7 @@ export class StoryView {
       transform: `translate(${b.x}, ${b.y})`,
       tabindex: 0,
       role: "button",
-      "aria-label": `Step ${s.seq + 1}: ${s.label}`,
+      "aria-label": m.story_step_aria({ seq: s.seq + 1, label: s.label }),
       "data-node": s.node,
     });
     g.append(svg("title", {}, node?.qualified_name ?? s.node));
@@ -352,7 +357,7 @@ export class StoryView {
         : s.kind;
       const helpers = s.folded.length;
       const helperText = helpers
-        ? `${b.expanded ? "▾" : "▸"} +${helpers} helper${helpers > 1 ? "s" : ""}`
+        ? `${b.expanded ? "▾" : "▸"} ${m.story_helpers_count({ count: helpers })}`
         : "";
       g.append(
         clampable(
@@ -374,7 +379,7 @@ export class StoryView {
           },
           helperText,
         );
-        toggle.append(svg("title", {}, "Show the helper functions folded into this step"));
+        toggle.append(svg("title", {}, m.story_helpers_title()));
         toggle.addEventListener("click", (ev) => {
           ev.stopPropagation();
           this.toggleHelpers(s.node);
@@ -449,7 +454,7 @@ export class StoryView {
         svg(
           "title",
           {},
-          `${e.kind}${e.target ? ` ${e.target}` : ""}${e.via ? ` via ${e.via}` : ""}`,
+          `${e.kind}${e.target ? ` ${e.target}` : ""}${e.via ? ` ${m.story_chip_via({ via: e.via })}` : ""}`,
         ),
       );
       g.append(chip);

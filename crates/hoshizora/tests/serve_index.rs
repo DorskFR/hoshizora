@@ -1,7 +1,9 @@
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -10,6 +12,7 @@ struct Server {
     child: Child,
     port: u16,
     data: PathBuf,
+    logs: Receiver<String>,
 }
 
 impl Drop for Server {
@@ -29,11 +32,9 @@ fn free_port() -> u16 {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("hoshizora-{name}-{}-{nanos}", std::process::id()));
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("hoshizora-{name}-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -41,7 +42,7 @@ fn scratch(name: &str) -> PathBuf {
 fn serve(project: &Path) -> Server {
     let data = scratch("data");
     let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_hoshizora"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hoshizora"))
         .arg("serve")
         .arg("--data-dir")
         .arg(&data)
@@ -50,11 +51,27 @@ fn serve(project: &Path) -> Server {
         .args(["--refresh-interval", "0"])
         .arg("--project")
         .arg(project)
-        .stdout(Stdio::null())
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    Server { child, port, data }
+    let stdout = child.stdout.take().unwrap();
+    let (tx, logs) = channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    Server {
+        child,
+        port,
+        data,
+        logs,
+    }
 }
 
 fn http(port: u16, method: &str, path: &str) -> Option<Value> {
@@ -78,18 +95,19 @@ fn project(server: &Server) -> Option<Value> {
         .cloned()
 }
 
+/// Rechecks the project each time the server logs a line: every status change is logged.
 fn wait_until(server: &Server, done: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(p) = project(server).filter(|p| done(p)) {
             return p;
         }
-        assert!(
-            Instant::now() < deadline,
-            "timed out, last: {:?}",
-            project(server)
-        );
-        std::thread::sleep(Duration::from_millis(100));
+        let left = deadline.saturating_duration_since(Instant::now());
+        match server.logs.recv_timeout(left) {
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => panic!("timed out, last: {:?}", project(server)),
+            Err(RecvTimeoutError::Disconnected) => panic!("server exited"),
+        }
     }
 }
 

@@ -1,9 +1,11 @@
 import "./styles.css";
 import { type Backend, createProjects, type ProjectsApi } from "./api";
+import { startFeedback } from "./chrome";
 import { FLOW, IMPACT } from "./graph/colors";
 import { buildView, containersToExpand } from "./graph/lod";
 import { GraphIndex } from "./graph/query";
 import { Scene } from "./graph/scene";
+import { m } from "./paraglide/messages.js";
 import { formatRoute, parseRoute, type Route } from "./router";
 import { SpanTracker, scheduleReplay } from "./runtime/tracker";
 import { type HeatMetric, Store } from "./state";
@@ -39,6 +41,7 @@ function splashEl(...lines: (Node | string)[]): HTMLElement {
 
 async function boot(): Promise<void> {
   const app = document.getElementById("app")!;
+  startFeedback(() => location.hash || "#/");
   const projects = await createProjects();
   let list: Project[] | null = null;
   try {
@@ -94,7 +97,7 @@ async function waitUntilReady(
   projects: ProjectsApi,
   id: string,
 ): Promise<Project | null> {
-  const status = h("span", null, "loading project…");
+  const status = h("span", null, m.main_loading_project());
   const splash = splashEl(status);
   app.append(splash);
   for (;;) {
@@ -104,8 +107,12 @@ async function waitUntilReady(
     } catch (err) {
       splash.replaceChildren(
         h("span", { class: "kanji" }, "星空"),
-        h("span", { class: "error" }, `Unknown project ${id}: ${(err as Error).message}`),
-        h("a", { href: "#/", class: "button" }, "All projects"),
+        h(
+          "span",
+          { class: "error" },
+          m.main_unknown_project({ id, error: (err as Error).message }),
+        ),
+        h("a", { href: "#/", class: "button" }, m.toolbar_all_projects()),
       );
       return null;
     }
@@ -116,12 +123,16 @@ async function waitUntilReady(
     if (p.status === "failed") {
       splash.replaceChildren(
         h("span", { class: "kanji" }, "星空"),
-        h("span", { class: "error" }, `${p.name} failed to index: ${p.error ?? "unknown error"}`),
-        h("a", { href: "#/", class: "button" }, "All projects"),
+        h(
+          "span",
+          { class: "error" },
+          m.main_index_failed({ name: p.name, error: p.error ?? m.main_unknown_error() }),
+        ),
+        h("a", { href: "#/", class: "button" }, m.toolbar_all_projects()),
       );
       return null;
     }
-    status.textContent = `${p.name}: ${p.status}…`;
+    status.textContent = m.main_project_status({ name: p.name, status: p.status });
     await new Promise((r) => setTimeout(r, 1500));
   }
 }
@@ -134,7 +145,7 @@ async function mountProject(
   const store = new Store(backend, ctx.project?.name ?? null);
   const projectId = ctx.route.project;
   const canvasHost = h("div", { class: "canvas" });
-  const splash = splashEl(h("span", null, "loading graph…"));
+  const splash = splashEl(h("span", null, m.main_loading_graph()));
   app.append(canvasHost, splash);
 
   try {
@@ -142,8 +153,8 @@ async function mountProject(
   } catch (err) {
     splash.replaceChildren(
       h("span", { class: "kanji" }, "星空"),
-      h("span", { class: "error" }, `Cannot load the graph: ${(err as Error).message}`),
-      h("span", { class: "muted" }, "Run `hoshizora serve`, or open with ?mock for fixtures."),
+      h("span", { class: "error" }, m.main_graph_failed({ error: (err as Error).message })),
+      h("span", { class: "muted" }, m.main_graph_failed_hint()),
     );
     return { applyRoute: () => undefined };
   }
@@ -170,7 +181,11 @@ async function mountProject(
   let stopStream: (() => void) | null = null;
   let replayTimers: number[] = [];
 
-  const ticker = h("ul", { class: "ticker", "aria-label": "Recent spans", "aria-live": "off" });
+  const ticker = h("ul", {
+    class: "ticker",
+    "aria-label": m.main_recent_spans(),
+    "aria-live": "off",
+  });
   app.append(ticker);
   function tick(span: RuntimeSpan): void {
     const dur = (span.end_unix_nanos - span.start_unix_nanos) / 1e6;
@@ -250,12 +265,19 @@ async function mountProject(
     const ms = Math.round(performance.now() - t);
     const b = scene.batched;
     const mode = b.nodes
-      ? " · batched (no picking: expand a file or search)"
+      ? ` · ${m.main_batched_nodes()}`
       : b.links
-        ? " · batched links"
+        ? ` · ${m.main_batched_links()}`
         : "";
     store.status(
-      `${view.nodes.length} nodes · ${view.links.length} links${view.dropped ? ` (+${view.dropped} hidden)` : ""} · ${store.graph.nodes.length} total · built in ${ms}ms${mode}`,
+      m.main_view_status({
+        nodes: view.nodes.length,
+        links: view.links.length,
+        hidden: view.dropped ? m.main_view_hidden({ count: view.dropped }) : "",
+        total: store.graph.nodes.length,
+        ms,
+        mode,
+      }),
     );
   }
 
@@ -317,7 +339,7 @@ async function mountProject(
       }
     } catch (err) {
       if (token === storyToken)
-        story.showError(name, `Could not build the story: ${(err as Error).message}`);
+        story.showError(name, m.main_story_failed({ error: (err as Error).message }));
       return;
     }
     if (token !== storyToken) return;
@@ -364,7 +386,7 @@ async function mountProject(
     try {
       store.impact = await backend.impact(id);
     } catch (err) {
-      store.status(`impact failed: ${(err as Error).message}`);
+      store.status(m.main_impact_failed({ error: (err as Error).message }));
       return;
     }
     store.mode = "impact";
@@ -422,7 +444,7 @@ async function mountProject(
         .runtimeStats()
         .then(applyStats)
         .catch(() => undefined);
-      store.status("Live: listening on /api/runtime/stream");
+      store.status(m.main_live_listening());
     } else {
       stopStream?.();
       stopStream = null;
@@ -480,10 +502,10 @@ async function mountProject(
       max: "4",
       step: "0.1",
       value: "1",
-      "aria-label": "Replay speed",
+      "aria-label": m.main_replay_speed(),
     });
     const label = h("span", { class: "mono small" }, "1.0×");
-    const replayBtn = h("button", { class: "ghost small", onclick: () => run() }, "▶ replay");
+    const replayBtn = h("button", { class: "ghost small", onclick: () => run() }, m.main_replay());
     slider.addEventListener("input", () => {
       speed = Number(slider.value);
       label.textContent = `${speed.toFixed(1)}×`;

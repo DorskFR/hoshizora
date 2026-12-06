@@ -1,17 +1,18 @@
 import { EDGE_COLORS, EFFECT_COLORS, EFFECT_ICONS, SYNTHETIC_COLORS } from "../graph/colors";
 import type { ColorBy } from "../graph/scene";
+import { m } from "../paraglide/messages.js";
 import type { Store } from "../state";
 import type { EdgeKind, EffectKind, NodeKind } from "../types";
 import { EFFECT_KINDS } from "../types";
 import { h } from "./dom";
 
-const EDGE_LEGEND: { kind: EdgeKind; note: string }[] = [
-  { kind: "calls", note: "thin" },
-  { kind: "spawns", note: "dashed" },
-  { kind: "requests", note: "arc" },
-  { kind: "handles", note: "arrow" },
-  { kind: "reads", note: "" },
-  { kind: "writes", note: "" },
+const EDGE_LEGEND: { kind: EdgeKind; note: (() => string) | null }[] = [
+  { kind: "calls", note: m.legend_note_thin },
+  { kind: "spawns", note: m.legend_note_dashed },
+  { kind: "requests", note: m.legend_note_arc },
+  { kind: "handles", note: m.legend_note_arrow },
+  { kind: "reads", note: null },
+  { kind: "writes", note: null },
 ];
 
 const SHAPES: { kind: NodeKind; glyph: string }[] = [
@@ -31,7 +32,7 @@ export class Legend {
   ) {
     const effects = h(
       "div",
-      { class: "fx-toggles", role: "group", "aria-label": "Effect kinds" },
+      { class: "fx-toggles", role: "group", "aria-label": m.legend_effect_kinds() },
       ...EFFECT_KINDS.map((k) => this.effectToggle(k)),
     );
     const transitive = h("input", {
@@ -66,26 +67,29 @@ export class Legend {
     });
     const colorBy = h(
       "select",
-      { "aria-label": "Colour nodes by", onchange: () => onColorBy(colorBy.value as ColorBy) },
-      h("option", { value: "effect" }, "Colour: effect"),
-      h("option", { value: "package" }, "Colour: package"),
+      {
+        "aria-label": m.legend_colour_label(),
+        onchange: () => onColorBy(colorBy.value as ColorBy),
+      },
+      h("option", { value: "effect" }, m.legend_colour_effect()),
+      h("option", { value: "package" }, m.legend_colour_package()),
     );
     const details = h(
       "details",
       { class: "legend-details" },
-      h("summary", null, "Map options & legend"),
+      h("summary", null, m.legend_summary()),
       h(
         "div",
         { class: "legend-row" },
         colorBy,
-        h("label", { class: "check" }, tests, " tests"),
-        h("label", { class: "check" }, routes, " routes as nodes"),
+        h("label", { class: "check" }, tests, ` ${m.legend_tests()}`),
+        h("label", { class: "check" }, routes, ` ${m.legend_routes_as_nodes()}`),
       ),
       h(
         "div",
         { class: "legend-row" },
-        h("label", { class: "check" }, transitive, " transitive effects"),
-        h("label", { class: "check" }, deps, " dependencies"),
+        h("label", { class: "check" }, transitive, ` ${m.legend_transitive()}`),
+        h("label", { class: "check" }, deps, ` ${m.legend_dependencies()}`),
       ),
       effects,
       h(
@@ -99,7 +103,7 @@ export class Legend {
               class: `edge-swatch edge-${e.kind}`,
               style: { background: EDGE_COLORS[e.kind] },
             }),
-            `${e.kind}${e.note ? ` · ${e.note}` : ""}`,
+            e.note ? m.legend_edge_note({ kind: e.kind, note: e.note() }) : e.kind,
           ),
         ),
       ),
@@ -114,12 +118,17 @@ export class Legend {
             s.kind,
           ),
         ),
-        h("span", { class: "legend-item" }, h("i", { class: "halo" }), "entrypoint"),
-        h("span", { class: "legend-item" }, h("i", { class: "dead-swatch" }), "dead"),
-        h("span", { class: "legend-item" }, h("i", { class: "dim-swatch" }), "name/heuristic edge"),
+        h("span", { class: "legend-item" }, h("i", { class: "halo" }), m.legend_entrypoint()),
+        h("span", { class: "legend-item" }, h("i", { class: "dead-swatch" }), m.legend_dead()),
+        h(
+          "span",
+          { class: "legend-item" },
+          h("i", { class: "dim-swatch" }),
+          m.legend_heuristic_edge(),
+        ),
       ),
     );
-    this.el = h("aside", { class: "legend", "aria-label": "Map options and legend" }, details);
+    this.el = h("aside", { class: "legend", "aria-label": m.legend_label() }, details);
   }
 
   private effectToggle(kind: EffectKind): HTMLElement {

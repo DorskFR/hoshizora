@@ -1,0 +1,10 @@
+#!/bin/sh
+dir=$(dirname "$0")
+n=$(cat "$0.count" 2>/dev/null || echo 0)
+n=$((n+1))
+echo $n > "$0.count"
+if [ "$n" -le "$(cat "$dir/fails")" ]; then
+  echo "fatal: $(cat "$dir/message")" >&2
+  exit 128
+fi
+printf 'abc\tHEAD\n'

@@ -6,3 +6,4 @@ viewer/dist
 examples/demo/**/target
 examples/demo/**/.venv
 .hoshizora
+viewer/src/paraglide

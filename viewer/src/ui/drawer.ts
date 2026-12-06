@@ -1,4 +1,5 @@
 import { IMPACT } from "../graph/colors";
+import { m } from "../paraglide/messages.js";
 import { waterfall } from "../runtime/tracker";
 import type { Store } from "../state";
 import type { Impact, TraceSummary } from "../types";
@@ -29,7 +30,7 @@ export class Drawer {
     this.body = h("div", { class: "drawer-body" });
     this.el = h(
       "section",
-      { class: "drawer", hidden: true, "aria-label": "Flow panel" },
+      { class: "drawer", hidden: true, "aria-label": m.drawer_label() },
       h(
         "div",
         { class: "drawer-head" },
@@ -38,7 +39,7 @@ export class Drawer {
         h("span", { class: "spacer" }),
         h(
           "button",
-          { class: "ghost small", "aria-label": "Close panel", onclick: () => this.hide() },
+          { class: "ghost small", "aria-label": m.drawer_close(), onclick: () => this.hide() },
           "✕",
         ),
       ),
@@ -61,16 +62,18 @@ export class Drawer {
     this.open();
     clear(this.extra);
     const name = this.store.index.node(impact.target)?.name ?? shortId(impact.target);
-    this.title.textContent = `Impact of changing ${name} · ${impact.affected.length} affected · ${impact.entrypoints.length} entrypoints`;
+    this.title.textContent = m.drawer_impact_title({
+      name,
+      affected: impact.affected.length,
+      entrypoints: impact.entrypoints.length,
+    });
     clear(this.body);
     if (!impact.entrypoints.length) {
       this.body.append(
         h(
           "p",
           { class: "muted pad" },
-          impact.affected.length
-            ? "Affected code is not reachable from any entrypoint."
-            : "Nothing depends on this node.",
+          impact.affected.length ? m.drawer_impact_unreachable() : m.drawer_impact_none(),
         ),
       );
       return;
@@ -120,7 +123,12 @@ export class Drawer {
     clear(this.extra);
     if (controls) this.extra.append(controls);
     const wf = waterfall(trace.spans);
-    this.title.textContent = `Trace ${trace.trace_id} · ${trace.root} · ${fmtMs(wf.totalMs)} · ${trace.spans.length} spans`;
+    this.title.textContent = m.drawer_trace_title({
+      id: trace.trace_id,
+      root: trace.root,
+      duration: fmtMs(wf.totalMs),
+      count: trace.spans.length,
+    });
     clear(this.body);
     const labelW = 240;
     const rowH = 22;
@@ -131,7 +139,7 @@ export class Drawer {
       height: wf.rows.length * rowH + 10,
       class: "wf-svg",
       role: "img",
-      "aria-label": "Trace waterfall",
+      "aria-label": m.drawer_waterfall_label(),
     });
     wf.rows.forEach((row, i) => {
       const y = i * rowH + 4;
@@ -173,7 +181,7 @@ export class Drawer {
         svg(
           "title",
           {},
-          `${row.span.name}\n${fmtMs(row.durationMs)} · waiting ${(row.waitRatio * 100).toFixed(0)}%`,
+          `${row.span.name}\n${m.drawer_span_timing({ duration: fmtMs(row.durationMs), percent: (row.waitRatio * 100).toFixed(0) })}`,
         ),
       );
       if (row.span.node) {
@@ -187,7 +195,7 @@ export class Drawer {
     });
     this.body.append(
       h("div", { class: "scroll-x" }, root),
-      h("div", { class: "muted small pad" }, "Solid: self time · hatched: waiting on child spans"),
+      h("div", { class: "muted small pad" }, m.drawer_waterfall_hint()),
     );
   }
 }

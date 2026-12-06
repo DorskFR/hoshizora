@@ -401,6 +401,11 @@ fn base64(input: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    fn unique() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    }
+
     #[test]
     fn slugs() {
         assert_eq!(
@@ -474,10 +479,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "hoshizora-lsremote-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            unique()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let git = |args: &[&str]| {
@@ -547,24 +549,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "hoshizora-fakegit-{name}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            unique()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fails"), fails.to_string()).unwrap();
+        std::fs::write(dir.join("message"), message).unwrap();
         let script = dir.join("git");
-        std::fs::write(
+        std::os::unix::fs::symlink(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-git"),
             &script,
-            format!(
-                "#!/bin/sh\nn=$(cat \"$0.count\" 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > \"$0.count\"\n\
-                 if [ $n -le {fails} ]; then echo \"fatal: {message}\" >&2; exit 128; fi\n\
-                 printf 'abc\\tHEAD\\n'\n"
-            ),
         )
         .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let opts = GitOptions {
             attempts: 4,
             program: Some(script),
@@ -612,7 +607,10 @@ mod tests {
         let err = ls_remote(&opts, "https://github.com/a/b", "HEAD")
             .await
             .unwrap_err();
-        assert!(format!("{err:#}").contains("Authentication failed"));
+        assert!(
+            format!("{err:#}").contains("Authentication failed"),
+            "{err:#}"
+        );
         assert_eq!(runs(&dir), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

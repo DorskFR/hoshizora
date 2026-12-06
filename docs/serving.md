@@ -71,6 +71,12 @@ curl -X POST localhost:7317/api/purge                              # every idle 
 
 The viewer's home screen shows the same sizes with "Purge clone" and "Purge all clones" buttons.
 
+## Feedback panel
+
+`--feedback-endpoint <url>` (`HOSHIZORA_FEEDBACK_ENDPOINT`) turns on the viewer's feedback panel
+([`@dorsk/hmm`](https://www.npmjs.com/package/@dorsk/hmm)): reports, with the server and viewer
+versions, are sent to `<url>/v1/reports`. Unset, the panel is off.
+
 ## Send spans
 
 hoshizora listens for OTLP/HTTP on its own port and on the standard port 4318, so stock SDKs
