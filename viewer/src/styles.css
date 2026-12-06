@@ -122,7 +122,7 @@ select,
 input[type="search"] {
   font: inherit;
   color: var(--text);
-  background: rgba(30, 40, 70, 0.7);
+  background: var(--c-bg-elev-2);
   border: 1px solid var(--panel-border);
   border-radius: 6px;
   padding: 5px 10px;
@@ -1118,7 +1118,7 @@ body.story-open .drawer {
   gap: 16px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--panel-border);
-  background: rgba(11, 16, 32, 0.9);
+  background: color-mix(in srgb, var(--bg-2) 90%, transparent);
 }
 
 .story-title {
@@ -1240,7 +1240,7 @@ body.story-open .drawer {
   gap: 8px;
   padding: 0 10px;
   border-radius: 8px;
-  background: rgba(20, 28, 52, 0.95);
+  background: color-mix(in srgb, var(--bg-2) 95%, transparent);
   border: 1px solid var(--panel-border);
   overflow: hidden;
   white-space: nowrap;
@@ -1410,7 +1410,7 @@ body.story-open .drawer {
   max-height: 100%;
   display: flex;
   flex-direction: column;
-  background: #0b1020;
+  background: var(--bg-2);
   border: 1px solid var(--panel-border);
   border-radius: 12px;
   box-shadow: 0 24px 80px rgba(0, 0, 0, 0.6);
@@ -1588,7 +1588,7 @@ body.story-open .drawer {
   font: inherit;
   font-size: 14px;
   color: var(--text);
-  background: rgba(30, 40, 70, 0.7);
+  background: var(--c-bg-elev-2);
   border: 1px solid var(--panel-border);
   border-radius: 6px;
   padding: 8px 12px;
