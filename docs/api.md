@@ -4,6 +4,14 @@ Served by `hoshizora serve` on `127.0.0.1:7317`. The same router also listens on
 OTLP/HTTP port `4318` (when free) so stock SDKs export to it with no configuration. All bodies are
 JSON; types live in `crates/hoshizora-model`.
 
+## Server
+
+| Endpoint | Response |
+|---|---|
+| `GET /healthz` | `200 {"status": "ok"}` |
+| `GET /version` | `{"version": "x.y.z"}`, the server version |
+| `GET /api/config` | `{"feedback_endpoint": string \| null}`, read by the viewer |
+
 ## Projects
 
 One server holds several projects. Every `/api/...` endpoint below is also served under

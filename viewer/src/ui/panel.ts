@@ -1,4 +1,5 @@
 import { EFFECT_COLORS, EFFECT_ICONS } from "../graph/colors";
+import { m } from "../paraglide/messages.js";
 import type { Store } from "../state";
 import type { Edge, NodeDetail, NodeStats } from "../types";
 import { clear, fmtNanos, fmtRate, h, shortId } from "./dom";
@@ -59,10 +60,19 @@ export class NodePanel {
     this.body = h("div", { class: "panel-body" });
     const close = h(
       "button",
-      { class: "ghost panel-close", "aria-label": "Close", onclick: () => store.select(null) },
+      {
+        class: "ghost panel-close",
+        "aria-label": m.panel_close(),
+        onclick: () => store.select(null),
+      },
       "×",
     );
-    this.el = h("section", { class: "node-panel", "aria-label": "Node details" }, close, this.body);
+    this.el = h(
+      "section",
+      { class: "node-panel", "aria-label": m.panel_node_details() },
+      close,
+      this.body,
+    );
     this.renderEmpty();
     store.on("selection", (id) => this.load(id));
     store.on("stats", () => this.refreshStats());
@@ -74,22 +84,14 @@ export class NodePanel {
       h(
         "div",
         { class: "empty" },
-        h("p", { class: "lead" }, "What happens when someone clicks a button?"),
+        h("p", { class: "lead" }, m.panel_empty_lead()),
         h(
           "button",
           { class: "primary big", onclick: () => this.actions.browseFlows() },
-          "▶ Browse flows",
+          m.panel_browse_flows(),
         ),
-        h(
-          "p",
-          { class: "muted" },
-          "Pick a UI action, HTTP route or command to see its story: a step-by-step diagram across the UI, services, workers and databases.",
-        ),
-        h(
-          "p",
-          { class: "muted small" },
-          "Or search ( / ) for a symbol, or click a star in the map. Double-click a package to open it.",
-        ),
+        h("p", { class: "muted" }, m.panel_empty_story_hint()),
+        h("p", { class: "muted small" }, m.panel_empty_search_hint()),
       ),
     );
   }
@@ -107,7 +109,7 @@ export class NodePanel {
       return;
     }
     clear(this.body);
-    this.body.append(h("div", { class: "muted pad" }, "Loading…"));
+    this.body.append(h("div", { class: "muted pad" }, m.panel_loading()));
     try {
       const detail = await this.store.backend.node(id);
       if (token !== this.token) return;
@@ -117,7 +119,7 @@ export class NodePanel {
       if (token !== this.token) return;
       clear(this.body);
       this.body.append(
-        h("div", { class: "error pad" }, `Could not load node: ${(err as Error).message}`),
+        h("div", { class: "error pad" }, m.panel_load_error({ error: (err as Error).message })),
       );
     }
   }
@@ -140,10 +142,10 @@ export class NodePanel {
         h(
           "button",
           { onclick: () => this.store.toggleExpanded(id) },
-          this.store.expanded.has(id) ? "Collapse in map" : "Expand in map",
+          this.store.expanded.has(id) ? m.panel_collapse_in_map() : m.panel_expand_in_map(),
         ),
       ),
-      h("h3", null, `${children.length} children`),
+      h("h3", null, m.panel_children_count({ count: children.length })),
       h(
         "ul",
         { class: "plain" },
@@ -181,8 +183,12 @@ export class NodePanel {
           { class: "row" },
           h("span", { class: `kind kind-${n.kind}` }, n.kind),
           n.entrypoint &&
-            h("span", { class: "chip entry" }, `entrypoint · ${n.entrypoint.replace("_", " ")}`),
-          n.dead && h("span", { class: "chip dead" }, "dead"),
+            h(
+              "span",
+              { class: "chip entry" },
+              m.panel_entrypoint_chip({ kind: n.entrypoint.replace("_", " ") }),
+            ),
+          n.dead && h("span", { class: "chip dead" }, m.panel_dead()),
           route && h("span", { class: "chip mono" }, this.store.index.node(route.from)?.name ?? ""),
         ),
         h("h2", null, n.name),
@@ -202,17 +208,13 @@ export class NodePanel {
             {
               class: "primary",
               onclick: () => this.actions.story(n.id),
-              title: "Step-by-step diagram of what this triggers (s)",
+              title: m.panel_story_title(),
             },
-            "▶ Story",
+            m.panel_story(),
           ),
-        h(
-          "button",
-          { onclick: () => this.actions.impact(n.id), title: "i" },
-          "Impact of changing this",
-        ),
-        h("button", { onclick: () => this.copyQuery(n.id) }, "Copy agent query"),
-        editorHref && h("a", { class: "button", href: editorHref }, "Open in editor"),
+        h("button", { onclick: () => this.actions.impact(n.id), title: "i" }, m.panel_impact()),
+        h("button", { onclick: () => this.copyQuery(n.id) }, m.panel_copy_query()),
+        editorHref && h("a", { class: "button", href: editorHref }, m.panel_open_in_editor()),
       ),
     );
     if (f?.doc) this.body.append(h("p", { class: "doc" }, f.doc));
@@ -228,7 +230,7 @@ export class NodePanel {
           h(
             "span",
             null,
-            "Source ",
+            `${m.panel_source()} `,
             h(
               "span",
               { class: "muted mono small" },
@@ -249,12 +251,8 @@ export class NodePanel {
       this.body.append(
         section(
           "source",
-          "Source",
-          h(
-            "p",
-            { class: "muted small", role: "note" },
-            "Source not available: the project's checkout is missing (purged clone). Reindex the project to restore it.",
-          ),
+          m.panel_source(),
+          h("p", { class: "muted small", role: "note" }, m.panel_source_missing()),
         ),
       );
     }
@@ -263,7 +261,7 @@ export class NodePanel {
       this.body.append(
         section(
           "signature",
-          "Signature & complexity",
+          m.panel_signature_title(),
           h("pre", { class: "signature mono" }, f.signature || n.qualified_name),
           f.params.length > 0 &&
             h(
@@ -275,9 +273,9 @@ export class NodePanel {
                 h(
                   "tr",
                   null,
-                  h("th", null, "name"),
-                  h("th", null, "type"),
-                  h("th", null, "default"),
+                  h("th", null, m.panel_param_name()),
+                  h("th", null, m.panel_param_type()),
+                  h("th", null, m.panel_param_default()),
                 ),
               ),
               h(
@@ -297,56 +295,64 @@ export class NodePanel {
           h(
             "dl",
             { class: "facts" },
-            h("dt", null, "returns"),
+            h("dt", null, m.panel_returns()),
             h("dd", { class: "mono" }, f.returns ?? "—"),
-            h("dt", null, "flags"),
+            h("dt", null, m.panel_flags()),
             h(
               "dd",
               null,
               [
-                f.is_async && "async",
-                f.is_method && "method",
-                f.recursive && "recursive",
+                f.is_async && m.panel_flag_async(),
+                f.is_method && m.panel_flag_method(),
+                f.recursive && m.panel_flag_recursive(),
                 f.visibility,
               ]
                 .filter(Boolean)
                 .join(" · "),
             ),
-            f.attributes.length > 0 && h("dt", null, "attributes"),
+            f.attributes.length > 0 && h("dt", null, m.panel_attributes()),
             f.attributes.length > 0 &&
               h("dd", { class: "mono" }, f.attributes.map((a) => `@${a}`).join(" ")),
-            h("dt", null, "complexity"),
+            h("dt", null, m.panel_complexity()),
             h(
               "dd",
               null,
               h(
                 "span",
                 { class: "mono" },
-                `${f.complexity.time} time · ${f.complexity.space} space`,
+                m.panel_complexity_value({ time: f.complexity.time, space: f.complexity.space }),
               ),
               f.complexity.basis.length > 0 &&
                 h("div", { class: "muted small" }, f.complexity.basis.join("; ")),
             ),
-            h("dt", null, "cyclomatic"),
+            h("dt", null, m.panel_cyclomatic()),
             h(
               "dd",
               null,
-              `${f.cyclomatic} · ${f.branches} branches · ${f.loops} loops (depth ${f.max_loop_depth})`,
+              m.panel_cyclomatic_value({
+                cyclomatic: f.cyclomatic,
+                branches: f.branches,
+                loops: f.loops,
+                depth: f.max_loop_depth,
+              }),
             ),
-            h("dt", null, "fan"),
-            h("dd", null, `in ${f.fan_in} · out ${f.fan_out}`),
+            h("dt", null, m.panel_fan()),
+            h("dd", null, m.panel_fan_value({ fanIn: f.fan_in, fanOut: f.fan_out })),
           ),
         ),
       );
     }
 
     this.body.append(
-      section("runtime", "Runtime", this.renderStats(stats)),
+      section("runtime", m.panel_runtime(), this.renderStats(stats)),
       section(
         "edges",
-        `Callers & callees (${d.incoming.filter((e) => e.kind !== "contains").length} / ${d.outgoing.filter((e) => e.kind !== "contains").length})`,
-        this.renderEdges("Called by", d.incoming, (e) => e.from),
-        this.renderEdges("Calls", d.outgoing, (e) => e.to),
+        m.panel_edges_title({
+          incoming: d.incoming.filter((e) => e.kind !== "contains").length,
+          outgoing: d.outgoing.filter((e) => e.kind !== "contains").length,
+        }),
+        this.renderEdges(m.panel_called_by(), d.incoming, (e) => e.from),
+        this.renderEdges(m.panel_calls(), d.outgoing, (e) => e.to),
       ),
     );
   }
@@ -354,7 +360,7 @@ export class NodePanel {
   private renderEffects(n: NodeDetail["node"]): HTMLElement {
     const body: HTMLElement[] = [];
     if (n.effects.direct.length === 0 && n.effects.transitive.length === 0) {
-      body.push(h("p", { class: "muted small" }, "Pure: no I/O, processes or locks detected."));
+      body.push(h("p", { class: "muted small" }, m.panel_pure()));
     }
     if (n.effects.direct.length) {
       body.push(
@@ -374,7 +380,7 @@ export class NodePanel {
               h(
                 "span",
                 { class: "muted small" },
-                ` via ${e.via} · L${e.line}${e.loop_depth > 0 ? ` · in loop ×${e.loop_depth}` : ""}${e.awaited ? " · awaited" : ""}`,
+                ` ${m.panel_effect_via({ via: e.via, line: e.line })}${e.loop_depth > 0 ? ` · ${m.panel_effect_in_loop({ depth: e.loop_depth })}` : ""}${e.awaited ? ` · ${m.panel_effect_awaited()}` : ""}`,
               ),
             ),
           ),
@@ -389,7 +395,7 @@ export class NodePanel {
         h(
           "div",
           { class: "chips" },
-          h("span", { class: "muted small" }, "through callees: "),
+          h("span", { class: "muted small" }, `${m.panel_through_callees()} `),
           ...transitiveOnly.map((k) =>
             h(
               "span",
@@ -400,13 +406,13 @@ export class NodePanel {
         ),
       );
     }
-    return section("effects", "Effects", ...body);
+    return section("effects", m.panel_effects(), ...body);
   }
 
   private renderStats(stats: NodeStats | null): HTMLElement {
     const box = h("div", { class: "stats-box" });
     if (!stats) {
-      box.append(h("p", { class: "muted small" }, "No spans observed yet."));
+      box.append(h("p", { class: "muted small" }, m.panel_no_spans()));
       return box;
     }
     const waitPct = stats.total_nanos
@@ -416,15 +422,15 @@ export class NodePanel {
       h(
         "div",
         { class: "stat-grid" },
-        stat("rate", fmtRate(stats.rate_per_sec)),
-        stat("count", String(stats.count)),
-        stat("errors", String(stats.errors)),
+        stat(m.panel_stat_rate(), fmtRate(stats.rate_per_sec)),
+        stat(m.panel_stat_count(), String(stats.count)),
+        stat(m.panel_stat_errors(), String(stats.errors)),
         stat("p50", fmtNanos(stats.p50_nanos)),
         stat("p95", fmtNanos(stats.p95_nanos)),
         stat("p99", fmtNanos(stats.p99_nanos)),
-        stat("self", fmtNanos(stats.count ? stats.self_nanos / stats.count : 0)),
-        stat("waiting", `${waitPct}%`),
-        stat("max", fmtNanos(stats.max_nanos)),
+        stat(m.panel_stat_self(), fmtNanos(stats.count ? stats.self_nanos / stats.count : 0)),
+        stat(m.panel_stat_waiting(), `${waitPct}%`),
+        stat(m.panel_stat_max(), fmtNanos(stats.max_nanos)),
       ),
     );
     return box;
@@ -443,7 +449,7 @@ export class NodePanel {
     return h(
       "div",
       null,
-      h("h4", null, `${title} (${shown.length})`),
+      h("h4", null, m.panel_edges_heading({ title, count: shown.length })),
       h(
         "ul",
         { class: "edges" },
@@ -462,7 +468,7 @@ export class NodePanel {
               h(
                 "span",
                 { class: "muted small" },
-                ` ${e.confidence}${e.line ? ` · L${e.line}` : ""}${e.loop_depth ? " · loop" : ""}`,
+                ` ${e.confidence}${e.line ? ` · ${m.panel_edge_line({ line: e.line })}` : ""}${e.loop_depth ? ` · ${m.panel_edge_loop()}` : ""}`,
               ),
             ),
           ),
@@ -477,7 +483,7 @@ export class NodePanel {
         : `hoshizora query node ${shellQuote(id)}`;
     try {
       await navigator.clipboard.writeText(cmd);
-      this.store.status(`Copied: ${cmd}`);
+      this.store.status(m.panel_copied({ cmd }));
     } catch {
       this.store.status(cmd);
     }

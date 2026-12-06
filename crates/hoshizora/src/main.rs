@@ -4,6 +4,7 @@ mod projects;
 mod queries;
 mod server;
 
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use hoshizora_core::{Index, Packs};
 use hoshizora_model::NodeKind;
+use hoshizora_model::clock::{Clock, SystemClock};
 use hoshizora_runtime::{NodeLookup, RuntimeConfig};
 use tracing_subscriber::EnvFilter;
 
@@ -88,6 +90,9 @@ enum Command {
         /// (`git ls-remote`); a moved ref triggers a rebuild. 0 disables the check.
         #[arg(long, env = "HOSHIZORA_REFRESH_INTERVAL", default_value_t = 15)]
         refresh_interval: u64,
+        /// Base URL of the hmm feedback server; the viewer's feedback panel is off when unset.
+        #[arg(long, env = "HOSHIZORA_FEEDBACK_ENDPOINT")]
+        feedback_endpoint: Option<String>,
     },
     /// Compare two revisions (source trees or graph files) and print JSON.
     Diff {
@@ -185,6 +190,7 @@ fn main() -> anyhow::Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_target(false)
+        .with_ansi(std::io::stdout().is_terminal())
         .init();
     let cli = Cli::parse();
     match cli.command {
@@ -205,6 +211,7 @@ fn main() -> anyhow::Result<()> {
             reindex,
             packs,
             refresh_interval,
+            feedback_endpoint,
         } => tokio::runtime::Runtime::new()?.block_on(cmd_serve(ServeArgs {
             graph,
             root,
@@ -217,6 +224,7 @@ fn main() -> anyhow::Result<()> {
             reindex,
             packs,
             refresh_interval,
+            feedback_endpoint,
         })),
         Command::Diff {
             base,
@@ -289,7 +297,9 @@ fn build_graph(root: &Path, extra_packs: Option<&Path>) -> anyhow::Result<hoshiz
         .with_context(|| format!("root {}", root.display()))?;
     let packs = load_packs(extra_packs)?;
     let files = hoshizora_adapters::index_tree(&root)?;
-    Ok(hoshizora_core::build_graph(&root, files, &packs))
+    let mut graph = hoshizora_core::build_graph(&root, files, &packs);
+    graph.meta.generated_at = SystemClock.now_rfc3339();
+    Ok(graph)
 }
 
 fn cmd_index(path: &Path, output: &Path, packs: Option<&Path>) -> anyhow::Result<()> {
@@ -367,6 +377,7 @@ struct ServeArgs {
     reindex: bool,
     packs: Option<PathBuf>,
     refresh_interval: u64,
+    feedback_endpoint: Option<String>,
 }
 
 async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
@@ -377,6 +388,7 @@ async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
         indexer,
         RuntimeConfig::default(),
         GitOptions::from_env(),
+        Arc::new(SystemClock),
     );
     let restored = state.restore()?;
     if restored > 0 {
@@ -416,7 +428,13 @@ async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
     if args.refresh_interval > 0 {
         state.spawn_refresh(std::time::Duration::from_secs(args.refresh_interval * 60));
     }
-    let app = server::router(Arc::clone(&state));
+    let ui = server::UiConfig {
+        feedback_endpoint: args
+            .feedback_endpoint
+            .clone()
+            .filter(|e| !e.trim().is_empty()),
+    };
+    let app = server::router_with(Arc::clone(&state), ui);
 
     let main_addr = SocketAddr::from((args.host, args.port));
     let main = tokio::net::TcpListener::bind(main_addr)

@@ -5,3 +5,5 @@ node_modules/
 /tmp/
 /viewer/test-results/
 /viewer/playwright-report/
+/viewer/src/paraglide/
+/viewer/project.inlang/cache/

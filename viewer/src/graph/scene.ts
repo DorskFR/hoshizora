@@ -1,5 +1,6 @@
 import ForceGraph3D from "3d-force-graph";
 import * as THREE from "three";
+import { m } from "../paraglide/messages.js";
 import type { NodeKind } from "../types";
 import {
   DEAD,
@@ -696,11 +697,12 @@ export class Scene {
 
   private tooltip(n: ViewNode): string {
     const parts = [
-      `<b>${esc(n.label)}</b> <span class="muted">${n.kind}${n.aggregate ? ` · ${n.members.length} nodes` : ""}</span>`,
+      `<b>${esc(n.label)}</b> <span class="muted">${n.kind}${n.aggregate ? ` · ${m.scene_tip_members({ count: n.members.length })}` : ""}</span>`,
     ];
     if (n.effects.length) parts.push(`<span class="muted">${n.effects.join(", ")}</span>`);
-    if (n.entrypoint) parts.push(`<span class="muted">entrypoint: ${n.entrypoint}</span>`);
-    if (n.dead) parts.push(`<span class="muted">dead</span>`);
+    if (n.entrypoint)
+      parts.push(`<span class="muted">${m.scene_tip_entrypoint({ kind: n.entrypoint })}</span>`);
+    if (n.dead) parts.push(`<span class="muted">${m.scene_tip_dead()}</span>`);
     return `<div class="tip">${parts.join("<br>")}</div>`;
   }
 

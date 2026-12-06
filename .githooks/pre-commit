@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+if [ -n "$(git diff --cached --name-only --diff-filter=ACMR -- '*.rs')" ]; then
+    cargo fmt --all -- --check
+fi
+viewer=$(git diff --cached --name-only --diff-filter=ACMR --relative=viewer/ -- 'viewer/*.ts' 'viewer/*.js' 'viewer/*.mjs' 'viewer/*.json')
+[ -z "$viewer" ] || (cd viewer && printf '%s\n' "$viewer" | xargs npx biome check --no-errors-on-unmatched)

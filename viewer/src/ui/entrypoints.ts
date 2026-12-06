@@ -1,44 +1,51 @@
 import { isTestNode } from "../graph/filters";
 import type { GraphIndex } from "../graph/query";
+import { m } from "../paraglide/messages.js";
 import type { EntrypointKind, GraphNode } from "../types";
 import { clear, h } from "./dom";
 
 interface Group {
   key: string;
-  title: string;
-  hint: string;
+  title: () => string;
+  hint: () => string;
   kinds: EntrypointKind[];
   optional?: "exports" | "tests";
 }
 
 const GROUPS: Group[] = [
-  { key: "ui", title: "UI actions", hint: "buttons, forms, event handlers", kinds: ["ui_handler"] },
+  { key: "ui", title: m.entry_group_ui_title, hint: m.entry_group_ui_hint, kinds: ["ui_handler"] },
   {
     key: "http",
-    title: "HTTP routes",
-    hint: "requests the server answers",
+    title: m.entry_group_http_title,
+    hint: m.entry_group_http_hint,
     kinds: ["http_handler"],
   },
   {
     key: "cli",
-    title: "Commands & mains",
-    hint: "binaries and CLI commands",
+    title: m.entry_group_cli_title,
+    hint: m.entry_group_cli_hint,
     kinds: ["main", "cli"],
   },
   {
     key: "job",
-    title: "Jobs & listeners",
-    hint: "background work, message handlers",
+    title: m.entry_group_job_title,
+    hint: m.entry_group_job_hint,
     kinds: ["job"],
   },
   {
     key: "export",
-    title: "Library exports",
-    hint: "public API used by other code",
+    title: m.entry_group_export_title,
+    hint: m.entry_group_export_hint,
     kinds: ["export"],
     optional: "exports",
   },
-  { key: "test", title: "Tests", hint: "test functions", kinds: ["test"], optional: "tests" },
+  {
+    key: "test",
+    title: m.entry_group_test_title,
+    hint: m.entry_group_test_hint,
+    kinds: ["test"],
+    optional: "tests",
+  },
 ];
 
 const PAGE = 300;
@@ -126,8 +133,8 @@ export class EntrypointPicker {
   ) {
     this.input = h("input", {
       type: "search",
-      placeholder: "Filter: spawn, sessions, POST /api…",
-      "aria-label": "Filter entrypoints",
+      placeholder: m.entry_filter_placeholder(),
+      "aria-label": m.entry_filter_aria(),
       oninput: () => this.render(),
       onkeydown: (ev) => {
         if (ev.key === "Enter") {
@@ -159,24 +166,20 @@ export class EntrypointPicker {
       },
       h(
         "section",
-        { class: "modal entry-picker", role: "dialog", "aria-label": "Flows" },
+        { class: "modal entry-picker", role: "dialog", "aria-label": m.entry_dialog_aria() },
         h(
           "header",
           { class: "modal-head" },
           h(
             "div",
             null,
-            h("h2", null, "Where does it start?"),
-            h(
-              "p",
-              { class: "muted small" },
-              "Everything a user, a request or a scheduler can trigger. Pick one to see its story.",
-            ),
+            h("h2", null, m.entry_heading()),
+            h("p", { class: "muted small" }, m.entry_intro()),
           ),
           h("span", { class: "spacer" }),
           h(
             "button",
-            { class: "ghost small", "aria-label": "Close", onclick: () => this.close() },
+            { class: "ghost small", "aria-label": m.entry_close(), onclick: () => this.close() },
             "✕",
           ),
         ),
@@ -184,10 +187,10 @@ export class EntrypointPicker {
           "div",
           { class: "modal-tools" },
           this.input,
-          toggle("library exports", (on) => {
+          toggle(m.entry_toggle_exports(), (on) => {
             this.exports = on;
           }),
-          toggle("tests", (on) => {
+          toggle(m.entry_toggle_tests(), (on) => {
             this.tests = on;
           }),
           this.countEl,
@@ -243,7 +246,7 @@ export class EntrypointPicker {
               "button",
               {
                 class: "entry-row",
-                title: `Open the story of ${r.node.qualified_name}`,
+                title: m.entry_open_story_title({ name: r.node.qualified_name }),
                 onclick: () => this.pickStory(r.node.id),
               },
               h("span", { class: group.key === "http" ? "mono" : "" }, r.title),
@@ -257,7 +260,7 @@ export class EntrypointPicker {
               "button",
               {
                 class: "ghost small inspect",
-                title: "Inspect without opening the story",
+                title: m.entry_inspect_title(),
                 onclick: () => {
                   this.close();
                   this.onInspect(r.node.id);
@@ -279,22 +282,22 @@ export class EntrypointPicker {
                 this.render();
               },
             },
-            `Show all ${matches.length}`,
+            m.entry_show_all({ count: matches.length }),
           ),
         );
       }
-      if (!matches.length) list.append(h("p", { class: "muted small pad" }, "No match."));
+      if (!matches.length) list.append(h("p", { class: "muted small pad" }, m.entry_no_match()));
       this.cols.append(
         h(
           "section",
           { class: `entry-col entry-${group.key}` },
-          h("h3", null, `${group.title} `, h("span", { class: "count" }, String(matches.length))),
-          h("p", { class: "muted small hint" }, group.hint),
+          h("h3", null, `${group.title()} `, h("span", { class: "count" }, String(matches.length))),
+          h("p", { class: "muted small hint" }, group.hint()),
           list,
         ),
       );
     }
-    this.countEl.textContent = `${total} entrypoints${this.tests ? "" : " · tests hidden"}`;
+    this.countEl.textContent = `${m.entry_count({ count: total })}${this.tests ? "" : ` · ${m.entry_tests_hidden()}`}`;
   }
 
   private pickStory(id: string): void {

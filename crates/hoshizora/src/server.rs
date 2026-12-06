@@ -20,6 +20,7 @@ use hoshizora_model::api::{
     AddProject, Insights, NodeDetail, Project, ProjectStatus, PurgeReport, Purged, Source,
     StatesReport, Storage, UpdateProject,
 };
+use hoshizora_model::clock::Clock;
 use hoshizora_model::{EdgeKind, Graph, Insight, LiveEvent, Node, NodeStats, RuntimeSpan};
 use hoshizora_runtime::route::{ProjectCandidate, project_for_span};
 use hoshizora_runtime::{NodeLookup, Runtime, RuntimeConfig, StatsSnapshot, Trace, otlp};
@@ -46,10 +47,16 @@ pub struct ProjectState<Q: GraphQueries> {
     graph_json: Bytes,
     slim_graph_json: Bytes,
     stats_restored: AtomicBool,
+    clock: Arc<dyn Clock>,
 }
 
 impl<Q: GraphQueries + 'static> ProjectState<Q> {
-    pub fn new(queries: Q, root: PathBuf, config: RuntimeConfig) -> Arc<Self> {
+    pub fn new(
+        queries: Q,
+        root: PathBuf,
+        config: RuntimeConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<Self> {
         let queries = Arc::new(queries);
         let runtime = Runtime::new(config, Arc::clone(&queries));
         let (events, _) = broadcast::channel(4096);
@@ -64,7 +71,12 @@ impl<Q: GraphQueries + 'static> ProjectState<Q> {
             graph_json,
             slim_graph_json,
             stats_restored: AtomicBool::new(false),
+            clock,
         })
+    }
+
+    fn now(&self) -> u64 {
+        self.clock.now_unix_nanos()
     }
 
     fn runtime(&self) -> std::sync::MutexGuard<'_, Runtime<Arc<Q>>> {
@@ -73,7 +85,7 @@ impl<Q: GraphQueries + 'static> ProjectState<Q> {
 
     /// Broadcasts stats for nodes that changed since the previous tick.
     pub fn publish_stats(&self) {
-        let now = hoshizora_runtime::now_unix_nanos();
+        let now = self.now();
         let changed = self.runtime().take_changed(now);
         if !changed.is_empty() {
             let _ = self.events.send(LiveEvent::Stats { stats: changed });
@@ -93,9 +105,7 @@ impl<Q: GraphQueries + 'static> ProjectState<Q> {
 
     /// Writes the aggregates to `path`; nothing is written while there are none.
     pub fn persist_stats(&self, path: &Path) {
-        let snapshot = self
-            .runtime()
-            .export_stats(hoshizora_runtime::now_unix_nanos());
+        let snapshot = self.runtime().export_stats(self.now());
         if snapshot.nodes.is_empty() {
             return;
         }
@@ -150,7 +160,18 @@ fn path_param(params: &RawPathParams, name: &str) -> Result<String, AppError> {
         .ok_or_else(|| AppError::bad_request(format!("missing {name}")))
 }
 
+/// Settings the viewer reads from `GET /api/config`.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct UiConfig {
+    pub feedback_endpoint: Option<String>,
+}
+
+#[cfg(test)]
 pub fn router<Q: GraphQueries + 'static>(state: Arc<AppState<Q>>) -> Router {
+    router_with(state, UiConfig::default())
+}
+
+pub fn router_with<Q: GraphQueries + 'static>(state: Arc<AppState<Q>>, ui: UiConfig) -> Router {
     let api = project_routes::<Q>("/api")
         .merge(project_routes::<Q>("/api/projects/{project}"))
         .route(
@@ -173,6 +194,9 @@ pub fn router<Q: GraphQueries + 'static>(state: Arc<AppState<Q>>) -> Router {
         .layer(CompressionLayer::new());
     Router::new()
         .merge(api)
+        .route("/healthz", get(healthz))
+        .route("/version", get(version))
+        .route("/api/config", get(move || async move { Json(ui) }))
         .route("/api/runtime/stream", get(stream::<Q>))
         .route("/api/projects/{project}/runtime/stream", get(stream::<Q>))
         .route("/v1/traces", post(traces_ingest::<Q>))
@@ -200,6 +224,14 @@ fn project_routes<Q: GraphQueries + 'static>(prefix: &str) -> Router<Arc<AppStat
         .route(&p("/runtime/stats"), get(runtime_stats::<Q>))
         .route(&p("/runtime/traces"), get(runtime_traces::<Q>))
         .route(&p("/runtime/traces/{trace_id}"), get(runtime_trace::<Q>))
+}
+
+async fn healthz() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok" }))
+}
+
+async fn version() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "version": env!("CARGO_PKG_VERSION") }))
 }
 
 /// Browser OTel exporters send credentials, which a wildcard origin would make the browser reject.
@@ -448,9 +480,7 @@ async fn node_detail<Q: GraphQueries>(
         }
         _ => None,
     };
-    let stats = state
-        .runtime()
-        .node_stats(&id, hoshizora_runtime::now_unix_nanos());
+    let stats = state.runtime().node_stats(&id, state.now());
     Ok(Json(NodeDetail {
         incoming: state.queries.incoming(&id),
         outgoing: state.queries.outgoing(&id),
@@ -661,9 +691,7 @@ pub fn all_insights<Q: GraphQueries>(
     inefficient: bool,
 ) -> Vec<Insight> {
     let statics = crate::queries::shown(state.queries.static_insights(opts), inefficient);
-    state
-        .runtime()
-        .insights(hoshizora_runtime::now_unix_nanos(), &statics)
+    state.runtime().insights(state.now(), &statics)
 }
 
 struct Candidate<Q: GraphQueries> {
@@ -741,10 +769,8 @@ async fn traces_ingest<Q: GraphQueries>(
         if let Some(version) = spans.iter().find_map(|s| s.attrs.get("service.version")) {
             state.note_version(&candidate.id, version);
         }
-        let events = candidate
-            .state
-            .runtime()
-            .ingest(spans, hoshizora_runtime::now_unix_nanos());
+        let now = candidate.state.now();
+        let events = candidate.state.runtime().ingest(spans, now);
         for event in events {
             let _ = candidate.state.events.send(event);
         }
@@ -768,7 +794,7 @@ async fn traces_ingest<Q: GraphQueries>(
 }
 
 async fn runtime_stats<Q: GraphQueries>(Proj(state): Proj<Q>) -> Json<Vec<NodeStats>> {
-    Json(state.runtime().stats(hoshizora_runtime::now_unix_nanos()))
+    Json(state.runtime().stats(state.now()))
 }
 
 #[derive(Deserialize)]
@@ -1092,11 +1118,13 @@ mod tests {
         dir
     }
 
-    fn rand_suffix() -> u128 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+    fn rand_suffix() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn fake_clock() -> Arc<dyn Clock> {
+        Arc::new(hoshizora_model::clock::FakeClock::at_secs(1_800_000_000))
     }
 
     fn fake_indexer() -> crate::projects::Indexer {
@@ -1109,6 +1137,7 @@ mod tests {
             fake_indexer(),
             RuntimeConfig::default(),
             Default::default(),
+            fake_clock(),
         )
     }
 
@@ -1300,6 +1329,39 @@ mod tests {
             .status()
     }
 
+    #[tokio::test]
+    async fn health_version_and_ui_config() {
+        let (app, _) = app();
+        let (status, body) = get_json(&app, "/healthz").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "ok");
+        let (status, body) = get_json(&app, "/version").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            serde_json::json!({ "version": env!("CARGO_PKG_VERSION") })
+        );
+        let (_, body) = get_json(&app, "/api/config").await;
+        assert_eq!(body, serde_json::json!({ "feedback_endpoint": null }));
+
+        let configured = router_with(
+            app_state(),
+            UiConfig {
+                feedback_endpoint: Some("https://feedback.example.com".into()),
+            },
+        );
+        let (_, body) = get_json(&configured, "/api/config").await;
+        assert_eq!(body["feedback_endpoint"], "https://feedback.example.com");
+    }
+
+    #[test]
+    fn indexed_at_comes_from_the_clock() {
+        let app_state = app_state();
+        let root = temp_root();
+        let p = app_state.insert_ready(path_project("fake", &root), Fake::new(), root, None);
+        assert_eq!(p.indexed_at.as_deref(), Some("2027-01-15T08:00:00Z"));
+    }
+
     #[test]
     fn stats_persist_and_restore_into_a_new_project_state() {
         let app_state = app_state();
@@ -1329,7 +1391,7 @@ mod tests {
         persist_all_stats(&app_state);
         assert!(path.exists());
 
-        let second = ProjectState::new(Fake::new(), root, RuntimeConfig::default());
+        let second = ProjectState::new(Fake::new(), root, RuntimeConfig::default(), fake_clock());
         second.restore_stats(&path);
         second.restore_stats(&path);
         let stats = second.runtime().node_stats(FN_ID, 7).unwrap();
@@ -1345,7 +1407,7 @@ mod tests {
     async fn otlp_ingest_updates_stats_traces_and_stream() {
         let (app, state) = app();
         let mut rx = state.events.subscribe();
-        let now = hoshizora_runtime::now_unix_nanos();
+        let now = state.now();
 
         let server = export(
             1,
@@ -1557,15 +1619,22 @@ mod tests {
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
-    async fn wait_ready(state: &AppState<Fake>, id: &str) -> Project {
-        for _ in 0..200 {
-            let p = state.get(id).unwrap();
-            if matches!(p.status, ProjectStatus::Ready | ProjectStatus::Failed) {
-                return p;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("{id} never finished");
+    fn settled(projects: &[Project]) -> bool {
+        projects
+            .iter()
+            .all(|p| matches!(p.status, ProjectStatus::Ready | ProjectStatus::Failed))
+    }
+
+    async fn wait_ready<Q: GraphQueries>(state: &AppState<Q>, id: &str) -> Project {
+        let done = |list: &[Project]| {
+            list.iter().any(|p| {
+                p.id == id && matches!(p.status, ProjectStatus::Ready | ProjectStatus::Failed)
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(120), state.wait_until(done))
+            .await
+            .unwrap_or_else(|_| panic!("{id} never finished"));
+        state.get(id).unwrap()
     }
 
     #[tokio::test]
@@ -1656,15 +1725,18 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error"], "project not found");
 
-        let slow = crate::projects::in_process(|_root| {
-            std::thread::sleep(Duration::from_millis(300));
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let slow = crate::projects::in_process(move |_root| {
+            let _ = gate.lock().unwrap().recv();
             Ok(Fake::new().graph)
         });
-        let app_state = AppState::new(
+        let app_state = AppState::<Fake>::new(
             temp_dir(),
             slow,
             RuntimeConfig::default(),
             Default::default(),
+            fake_clock(),
         );
         let app = router(Arc::clone(&app_state));
         let p = app_state.add_path(&temp_root(), None).unwrap();
@@ -1675,6 +1747,7 @@ mod tests {
         let (status, body) = get_json(&app, "/api/search?q=x").await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["status"], "indexing");
+        release.send(()).unwrap();
         let ready = wait_ready(&app_state, &p.id).await;
         assert_eq!(ready.status, ProjectStatus::Ready);
         assert_eq!(ready.nodes, 2);
@@ -1693,6 +1766,7 @@ mod tests {
             fake_indexer(),
             RuntimeConfig::default(),
             Default::default(),
+            fake_clock(),
         );
         let mut p = path_project("fake", &root);
         p.services = vec!["api".into()];
@@ -1742,6 +1816,7 @@ mod tests {
             fake_indexer(),
             RuntimeConfig::default(),
             Default::default(),
+            fake_clock(),
         );
         assert_eq!(second.restore().unwrap(), 3);
         let restored = second.list();
@@ -2005,6 +2080,7 @@ mod tests {
                 timeout: Some(Duration::from_secs(60)),
                 ..Default::default()
             },
+            fake_clock(),
         );
         let app = router(Arc::clone(&app_state));
         let url = format!("file://{}", bare.display());
@@ -2019,16 +2095,7 @@ mod tests {
         let id = p.id.clone();
         let wait = |id: String| {
             let s = Arc::clone(&app_state);
-            async move {
-                for _ in 0..400 {
-                    let p = s.get(&id).unwrap();
-                    if matches!(p.status, ProjectStatus::Ready | ProjectStatus::Failed) {
-                        return p;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                panic!("never finished")
-            }
+            async move { wait_ready(&s, &id).await }
         };
         let ready = wait(p.id.clone()).await;
         assert_eq!(ready.status, ProjectStatus::Ready, "{:?}", ready.error);
@@ -2212,6 +2279,7 @@ mod tests {
                     timeout: Some(Duration::from_secs(60)),
                     ..Default::default()
                 },
+                fake_clock(),
             )
         };
         let app_state = make_state();
@@ -2228,17 +2296,10 @@ mod tests {
         let wait = |s: &Arc<AppState<crate::queries::GraphIndex>>| {
             let s = Arc::clone(s);
             async move {
-                for _ in 0..400 {
-                    let all = s.list();
-                    if all
-                        .iter()
-                        .all(|p| matches!(p.status, ProjectStatus::Ready | ProjectStatus::Failed))
-                    {
-                        return all;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                panic!("never finished")
+                tokio::time::timeout(Duration::from_secs(120), s.wait_until(settled))
+                    .await
+                    .expect("never finished");
+                s.list()
             }
         };
         for p in wait(&app_state).await {

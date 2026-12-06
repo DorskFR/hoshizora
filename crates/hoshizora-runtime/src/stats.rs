@@ -547,11 +547,7 @@ mod tests {
             .collect();
         table.apply(&updates);
         table.apply(&[recorded("fn:b", 0, 5, true, &[])]);
-        let dir = std::env::temp_dir().join(format!(
-            "hoshizora-stats-{}-{}",
-            std::process::id(),
-            crate::now_unix_nanos()
-        ));
+        let dir = std::env::temp_dir().join(format!("hoshizora-stats-{}", std::process::id()));
         let path = dir.join("stats").join("p.json");
 
         let snapshot = table.to_snapshot(123);

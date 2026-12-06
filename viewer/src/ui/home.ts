@@ -1,13 +1,15 @@
 import type { ProjectsApi } from "../api";
+import { logo, themePicker, versionsEl } from "../chrome";
+import { m } from "../paraglide/messages.js";
 import type { Project, ProjectStorage, Storage } from "../types";
 import { clear, h } from "./dom";
 
 const POLL_MS = 1500;
-const STATUS_TEXT: Record<Project["status"], string> = {
-  cloning: "Cloning…",
-  indexing: "Indexing…",
-  ready: "Ready",
-  failed: "Failed",
+const STATUS_TEXT: Record<Project["status"], () => string> = {
+  cloning: m.home_status_cloning,
+  indexing: m.home_status_indexing,
+  ready: m.home_status_ready,
+  failed: m.home_status_failed,
 };
 
 export function sourceText(p: Project): string {
@@ -19,10 +21,10 @@ function ago(iso: string | null): string {
   if (!iso) return "";
   const s = (Date.now() - Date.parse(iso)) / 1000;
   if (Number.isNaN(s)) return iso;
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.round(s / 60)} min ago`;
-  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
-  return `${Math.round(s / 86400)} d ago`;
+  if (s < 60) return m.home_ago_just_now();
+  if (s < 3600) return m.home_ago_minutes({ count: Math.round(s / 60) });
+  if (s < 86400) return m.home_ago_hours({ count: Math.round(s / 3600) });
+  return m.home_ago_days({ count: Math.round(s / 86400) });
 }
 
 function bytes(n: number): string {
@@ -67,19 +69,19 @@ export class ProjectHome {
     this.url = h("input", {
       type: "text",
       placeholder: "https://github.com/owner/repo",
-      "aria-label": "Git URL",
+      "aria-label": m.home_url_label(),
       autocomplete: "off",
       spellcheck: false,
     });
     this.ref = h("input", {
       type: "text",
-      placeholder: "branch / tag (optional)",
-      "aria-label": "Git ref",
+      placeholder: m.home_ref_placeholder(),
+      "aria-label": m.home_ref_label(),
       autocomplete: "off",
       spellcheck: false,
       class: "ref",
     });
-    this.addBtn = h("button", { class: "primary", type: "submit" }, "Add repository");
+    this.addBtn = h("button", { class: "primary", type: "submit" }, m.home_add_button());
     this.error = h("p", { class: "error small", hidden: true });
     this.list = h("div", { class: "project-list" });
     this.usage = h("span", { class: "small muted", hidden: true });
@@ -87,17 +89,12 @@ export class ProjectHome {
       "button",
       {
         hidden: true,
-        title: "Delete every idle clone to free disk space; graphs stay and reindex clones again",
+        title: m.home_purge_all_title(),
         onclick: () => {
-          if (
-            confirm(
-              "Purge all clones? Projects and their graphs stay browsable; source is unavailable until each is reindexed.",
-            )
-          )
-            void this.act(() => this.api.purgeAll());
+          if (confirm(m.home_purge_all_confirm())) void this.act(() => this.api.purgeAll());
         },
       },
-      "Purge all clones",
+      m.home_purge_all(),
     );
     const form = h("form", { class: "add-form" }, this.url, this.ref, this.addBtn);
     form.addEventListener("submit", (ev) => {
@@ -110,22 +107,24 @@ export class ProjectHome {
       h(
         "header",
         { class: "home-head" },
-        h("span", { class: "kanji" }, "星空"),
+        logo(40),
         h(
           "div",
-          null,
+          { class: "home-title" },
           h("h1", null, "hoshizora"),
-          h("p", { class: "muted" }, "Pick a codebase to explore, or add one."),
+          versionsEl(),
+          h("p", { class: "muted" }, m.home_subtitle()),
         ),
+        themePicker(),
       ),
-      h("section", { class: "home-add" }, h("h3", null, "Add a repository"), form, this.error),
+      h("section", { class: "home-add" }, h("h3", null, m.home_add_title()), form, this.error),
       h(
         "section",
         null,
         h(
           "div",
           { class: "row projects-head" },
-          h("h3", null, "Projects"),
+          h("h3", null, m.home_projects_title()),
           this.usage,
           this.purgeAllBtn,
         ),
@@ -151,7 +150,7 @@ export class ProjectHome {
         this.api.storage().catch(() => null),
       ]);
     } catch (err) {
-      this.showError(`Cannot list projects: ${(err as Error).message}`);
+      this.showError(m.home_list_failed({ error: (err as Error).message }));
     }
     this.render();
     const pending = this.projects.some((p) => p.status === "cloning" || p.status === "indexing");
@@ -187,7 +186,7 @@ export class ProjectHome {
       this.openWhenReady = p.id;
       await this.refresh();
     } catch (err) {
-      this.showError(`Could not add ${url}: ${(err as Error).message}`);
+      this.showError(m.home_add_failed({ url, error: (err as Error).message }));
     } finally {
       this.addBtn.disabled = false;
     }
@@ -212,10 +211,10 @@ export class ProjectHome {
       "label",
       {
         class: "check small",
-        title: "Periodically check the remote and reindex when the tracked ref moves",
+        title: m.home_auto_refresh_title(),
       },
       toggle,
-      " Auto-refresh",
+      ` ${m.home_auto_refresh()}`,
     );
   }
 
@@ -228,8 +227,14 @@ export class ProjectHome {
     this.usage.hidden = !s;
     this.purgeAllBtn.hidden = !s;
     if (!s) return;
-    const parts = [`clones ${bytes(s.clone_bytes)}`, `graphs ${bytes(s.graph_bytes)}`];
-    if (s.disk) parts.push(`${bytes(s.disk.free_bytes)} free of ${bytes(s.disk.total_bytes)}`);
+    const parts = [
+      m.home_usage_clones({ size: bytes(s.clone_bytes) }),
+      m.home_usage_graphs({ size: bytes(s.graph_bytes) }),
+    ];
+    if (s.disk)
+      parts.push(
+        m.home_usage_disk({ free: bytes(s.disk.free_bytes), total: bytes(s.disk.total_bytes) }),
+      );
     this.usage.textContent = parts.join(" · ");
     this.purgeAllBtn.disabled = !s.projects.some((p) => p.clone_bytes !== null);
   }
@@ -238,9 +243,7 @@ export class ProjectHome {
     clear(this.list);
     this.renderUsage();
     if (!this.projects.length) {
-      this.list.append(
-        h("p", { class: "muted pad" }, "No projects yet. Paste a git URL above to index one."),
-      );
+      this.list.append(h("p", { class: "muted pad" }, m.home_empty()));
       return;
     }
     for (const p of this.projects) {
@@ -262,37 +265,37 @@ export class ProjectHome {
               "span",
               { class: `status-badge status-${p.status}` },
               busy && h("i", { class: "spinner" }),
-              STATUS_TEXT[p.status],
+              STATUS_TEXT[p.status](),
             ),
             this.openWhenReady === p.id &&
               busy &&
-              h("span", { class: "muted small" }, "opens when ready"),
+              h("span", { class: "muted small" }, m.home_opens_when_ready()),
           ),
           h("div", { class: "mono small muted wrap" }, sourceText(p)),
           h(
             "div",
             { class: "small muted project-meta" },
             p.commit && h("span", { class: "mono" }, p.commit.slice(0, 8)),
-            p.indexed_at && h("span", null, `indexed ${ago(p.indexed_at)}`),
-            ready && h("span", null, `${compact(p.nodes)} nodes · ${compact(p.edges)} edges`),
+            p.indexed_at && h("span", null, m.home_indexed({ ago: ago(p.indexed_at) })),
+            ready &&
+              h("span", null, m.home_counts({ nodes: compact(p.nodes), edges: compact(p.edges) })),
             usage &&
               h(
                 "span",
-                { title: "Disk used by this project's clone and graph" },
+                { title: m.home_usage_title() },
                 p.source.kind === "git"
-                  ? `clone ${hasClone ? bytes(usage.clone_bytes ?? 0) : "purged"} · graph ${bytes(usage.graph_bytes)}`
-                  : `graph ${bytes(usage.graph_bytes)}`,
+                  ? m.home_usage_project({
+                      clone: hasClone ? bytes(usage.clone_bytes ?? 0) : m.home_usage_purged(),
+                      graph: bytes(usage.graph_bytes),
+                    })
+                  : m.home_usage_graph({ graph: bytes(usage.graph_bytes) }),
               ),
           ),
           p.source.kind === "git" &&
             usage &&
             !hasClone &&
             !busy &&
-            h(
-              "div",
-              { class: "small muted" },
-              "Clone purged: source is not available until the project is reindexed.",
-            ),
+            h("div", { class: "small muted" }, m.home_clone_purged()),
           p.error && h("div", { class: "error small" }, p.error),
         ),
         h(
@@ -301,16 +304,16 @@ export class ProjectHome {
           h(
             "button",
             { class: "primary", disabled: !ready, onclick: () => this.onOpen(p.id) },
-            "Open",
+            m.home_open(),
           ),
           h(
             "button",
             {
               disabled: busy,
-              title: "Fetch the latest commit and rebuild the graph",
+              title: m.home_reindex_title(),
               onclick: () => this.act(() => this.api.reindex(p.id)),
             },
-            "Reindex",
+            m.home_reindex(),
           ),
           p.source.kind === "git" && this.autoRefreshToggle(p),
           p.source.kind === "git" &&
@@ -318,18 +321,13 @@ export class ProjectHome {
               "button",
               {
                 disabled: busy || !hasClone,
-                title:
-                  "Delete the clone to free disk space; the graph stays and reindex clones again",
+                title: m.home_purge_title(),
                 onclick: () => {
-                  if (
-                    confirm(
-                      `Purge the clone of ${p.name}? The graph stays browsable; source is unavailable until it is reindexed.`,
-                    )
-                  )
+                  if (confirm(m.home_purge_confirm({ name: p.name })))
                     void this.act(() => this.api.purge(p.id));
                 },
               },
-              "Purge clone",
+              m.home_purge(),
             ),
           h(
             "button",
@@ -337,13 +335,11 @@ export class ProjectHome {
               class: "danger",
               disabled: busy,
               onclick: () => {
-                if (
-                  confirm(`Remove ${p.name} from hoshizora? The clone and its graph are deleted.`)
-                )
+                if (confirm(m.home_remove_confirm({ name: p.name })))
                   void this.act(() => this.api.remove(p.id));
               },
             },
-            "Delete",
+            m.home_delete(),
           ),
         ),
       );

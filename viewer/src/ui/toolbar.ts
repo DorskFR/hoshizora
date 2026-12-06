@@ -1,5 +1,7 @@
+import { brand, themePicker } from "../chrome";
 import { isTestNode } from "../graph/filters";
 import type { Level } from "../graph/lod";
+import { m } from "../paraglide/messages.js";
 import type { HeatMetric, Store } from "../state";
 import type { SearchHit } from "../types";
 import { clear, h } from "./dom";
@@ -38,8 +40,8 @@ export class Toolbar {
   ) {
     this.search = h("input", {
       type: "search",
-      placeholder: "Search functions, routes, tables…  ( / )",
-      "aria-label": "Search nodes",
+      placeholder: m.toolbar_search_placeholder(),
+      "aria-label": m.toolbar_search_label(),
       autocomplete: "off",
       oninput: () => this.onInput(),
       onkeydown: (ev) => this.onKey(ev),
@@ -49,21 +51,21 @@ export class Toolbar {
       "button",
       {
         class: "primary",
-        title: "Every UI action, HTTP route, command and job: pick one to see its story (e)",
+        title: m.toolbar_flows_title(),
         onclick: () => this.actions.browseFlows(),
       },
-      "▶ Flows",
+      m.toolbar_flows(),
     );
 
     const levelSel = h(
       "select",
       {
-        "aria-label": "Level of detail",
+        "aria-label": m.toolbar_level_label(),
         onchange: () => this.store.setLevel(levelSel.value as Level),
       },
-      h("option", { value: "packages" }, "Packages"),
-      h("option", { value: "files" }, "Files"),
-      h("option", { value: "functions" }, "Functions"),
+      h("option", { value: "packages" }, m.toolbar_level_packages()),
+      h("option", { value: "files" }, m.toolbar_level_files()),
+      h("option", { value: "functions" }, m.toolbar_level_functions()),
     );
     levelSel.value = store.level;
     store.on("view", () => {
@@ -73,13 +75,13 @@ export class Toolbar {
     const heatSel = h(
       "select",
       {
-        "aria-label": "Heat overlay",
+        "aria-label": m.toolbar_heat_label(),
         onchange: () => this.actions.heat(heatSel.value as HeatMetric),
       },
-      h("option", { value: "off" }, "Heat: off"),
-      h("option", { value: "self" }, "Heat: self time"),
-      h("option", { value: "rate" }, "Heat: call rate"),
-      h("option", { value: "p95" }, "Heat: p95"),
+      h("option", { value: "off" }, m.toolbar_heat_off()),
+      h("option", { value: "self" }, m.toolbar_heat_self()),
+      h("option", { value: "rate" }, m.toolbar_heat_rate()),
+      h("option", { value: "p95" }, m.toolbar_heat_p95()),
     );
     this.liveDot = h("span", { class: "dot" });
     this.runtimeBtn = h(
@@ -90,9 +92,13 @@ export class Toolbar {
         onclick: () => this.actions.runtime(!this.store.runtimeOn),
       },
       this.liveDot,
-      " Live",
+      ` ${m.toolbar_live()}`,
     );
-    this.fpsEl = h("span", { class: "fps mono", "aria-label": "Frames per second" }, "– fps");
+    this.fpsEl = h(
+      "span",
+      { class: "fps mono", "aria-label": m.toolbar_fps_label() },
+      m.toolbar_fps_unknown(),
+    );
     this.statusEl = h("span", { class: "status muted", "aria-live": "polite" });
     this.modeEl = h("span", { class: "mode" });
 
@@ -108,34 +114,30 @@ export class Toolbar {
       h(
         "button",
         { class: "ghost", onclick: () => this.actions.togglePanel("insights") },
-        "Insights",
+        m.toolbar_insights(),
       ),
-      h("button", { class: "ghost", onclick: () => this.actions.togglePanel("traces") }, "Traces"),
+      h(
+        "button",
+        { class: "ghost", onclick: () => this.actions.togglePanel("traces") },
+        m.toolbar_traces(),
+      ),
       h(
         "button",
         {
           class: "ghost",
-          "aria-label": "Fit graph to view",
+          "aria-label": m.toolbar_fit_label(),
           onclick: () => this.actions.zoomToFit(),
         },
         "⤢",
       ),
       this.fpsEl,
+      themePicker(),
     );
 
     this.el = h(
       "header",
       { class: "toolbar" },
-      h(
-        actions.home ? "button" : "div",
-        {
-          class: "brand",
-          title: actions.home ? "All projects" : "",
-          onclick: () => actions.home?.(),
-        },
-        h("span", { class: "kanji" }, "星空"),
-        h("span", null, "hoshizora"),
-      ),
+      brand(actions.home ? "button" : "div", actions.home),
       store.projectName && h("span", { class: "project-name" }, store.projectName),
       flowsBtn,
       h("div", { class: "search-wrap" }, this.search, this.results),
@@ -157,7 +159,7 @@ export class Toolbar {
   }
 
   setFps(fps: number): void {
-    this.fpsEl.textContent = `${fps} fps`;
+    this.fpsEl.textContent = m.toolbar_fps({ fps });
   }
 
   setLive(open: boolean): void {
@@ -171,13 +173,13 @@ export class Toolbar {
       h(
         "span",
         { class: `chip mode-${this.store.mode}` },
-        this.store.mode === "flow" ? "Story on map" : "Impact",
+        this.store.mode === "flow" ? m.toolbar_mode_story() : m.toolbar_mode_impact(),
       ),
       h(
         "button",
         {
           class: "ghost small",
-          "aria-label": "Exit mode",
+          "aria-label": m.toolbar_exit_mode(),
           onclick: () => this.store.setMode("explore"),
         },
         "✕",
@@ -218,7 +220,7 @@ export class Toolbar {
     clear(this.results);
     this.results.hidden = false;
     if (!this.hits.length)
-      this.results.append(h("li", { class: "muted pad" }, "No matches outside tests."));
+      this.results.append(h("li", { class: "muted pad" }, m.toolbar_no_matches()));
     this.hits.forEach((hit, i) => {
       const n = this.store.index.node(hit.node);
       const where = n?.file
@@ -252,7 +254,7 @@ export class Toolbar {
               "button",
               {
                 class: "ghost small story-btn",
-                title: "Open the story from here",
+                title: m.toolbar_story_title(),
                 onclick: (ev) => {
                   ev.stopPropagation();
                   this.results.hidden = true;
@@ -260,7 +262,7 @@ export class Toolbar {
                   this.actions.story(hit.node);
                 },
               },
-              "▶ Story",
+              m.toolbar_story(),
             ),
         ),
       );
@@ -282,7 +284,9 @@ export class Toolbar {
             "label",
             { class: "check" },
             toggle,
-            this.showTests ? " include tests" : ` include tests (${this.hiddenTests} hidden)`,
+            this.showTests
+              ? ` ${m.toolbar_include_tests()}`
+              : ` ${m.toolbar_include_tests_hidden({ count: this.hiddenTests })}`,
           ),
         ),
       );

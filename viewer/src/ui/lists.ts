@@ -1,17 +1,18 @@
 import { isTestNode } from "../graph/filters";
+import { m } from "../paraglide/messages.js";
 import type { Store } from "../state";
 import type { Insight, TraceSummary } from "../types";
 import { clear, fmtMs, fmtNanos, fmtRate, h, shortId } from "./dom";
 
-const INSIGHT_LABELS: Partial<Record<string, string>> = {
-  inefficient: "Inefficient code",
-  hot_path: "Hot paths",
-  waiting: "Waiting on I/O",
-  parallelisable: "Parallelisable",
-  io_in_loop: "I/O in loop",
-  never_observed: "Never observed",
-  unhandled_values: "Unhandled values",
-  read_then_write: "Read then write across await",
+const INSIGHT_LABELS: Partial<Record<string, () => string>> = {
+  inefficient: m.lists_kind_inefficient,
+  hot_path: m.lists_kind_hot_path,
+  waiting: m.lists_kind_waiting,
+  parallelisable: m.lists_kind_parallelisable,
+  io_in_loop: m.lists_kind_io_in_loop,
+  never_observed: m.lists_kind_never_observed,
+  unhandled_values: m.lists_kind_unhandled_values,
+  read_then_write: m.lists_kind_read_then_write,
 };
 
 const INSIGHTS_PER_GROUP = 40;
@@ -29,17 +30,17 @@ export class InsightsPanel {
     this.body = h("div", { class: "panel-body" });
     this.el = h(
       "section",
-      { class: "side-list", hidden: true, "aria-label": "Insights" },
+      { class: "side-list", hidden: true, "aria-label": m.lists_insights_title() },
       h(
         "div",
         { class: "drawer-head" },
-        h("span", { class: "drawer-title" }, "Insights"),
+        h("span", { class: "drawer-title" }, m.lists_insights_title()),
         h("span", { class: "spacer" }),
         h(
           "button",
           {
             class: "ghost small",
-            "aria-label": "Close insights",
+            "aria-label": m.lists_close_insights(),
             onclick: () => this.toggle(false),
           },
           "✕",
@@ -53,7 +54,7 @@ export class InsightsPanel {
     this.el.hidden = !show;
     if (!show) return;
     clear(this.body);
-    this.body.append(h("div", { class: "muted pad" }, "Loading…"));
+    this.body.append(h("div", { class: "muted pad" }, m.lists_loading()));
     try {
       const { insights } = await this.store.backend.insights();
       this.all = insights;
@@ -86,7 +87,9 @@ export class InsightsPanel {
           "label",
           { class: "check small muted" },
           box,
-          this.showTests ? " include tests" : ` include tests (${hidden} hidden)`,
+          this.showTests
+            ? ` ${m.lists_include_tests()}`
+            : ` ${m.lists_include_tests_hidden({ count: hidden })}`,
         ),
       );
     }
@@ -95,9 +98,7 @@ export class InsightsPanel {
         h(
           "p",
           { class: "muted pad" },
-          this.all.length
-            ? "Every finding is in test code."
-            : "No findings yet. Insights appear once the graph is analysed and spans arrive.",
+          this.all.length ? m.lists_all_in_tests() : m.lists_no_findings(),
         ),
       );
       return;
@@ -115,7 +116,7 @@ export class InsightsPanel {
         h(
           "summary",
           null,
-          `${INSIGHT_LABELS[kind] ?? kind.replace(/_/g, " ")} `,
+          `${INSIGHT_LABELS[kind]?.() ?? kind.replace(/_/g, " ")} `,
           h("span", { class: "count" }, String(items.length)),
         ),
       );
@@ -134,7 +135,11 @@ export class InsightsPanel {
       }
       if (items.length > INSIGHTS_PER_GROUP)
         group.append(
-          h("p", { class: "muted small pad" }, `+${items.length - INSIGHTS_PER_GROUP} more`),
+          h(
+            "p",
+            { class: "muted small pad" },
+            m.lists_more({ count: items.length - INSIGHTS_PER_GROUP }),
+          ),
         );
       this.body.append(group);
     }
@@ -169,21 +174,50 @@ const KNOWN_FIELDS = new Set([
 function describeKnown(i: Insight): string {
   switch (i.kind) {
     case "inefficient":
-      return `${i.self_p95_nanos == null ? "no runtime data" : `self p95 ${fmtNanos(i.self_p95_nanos)}`} · ${i.complexity} · ${i.reasons.join(", ")}`;
+      return m.lists_inefficient({
+        self:
+          i.self_p95_nanos == null
+            ? m.lists_no_runtime_data()
+            : m.lists_self_p95({ time: fmtNanos(i.self_p95_nanos) }),
+        complexity: i.complexity,
+        reasons: i.reasons.join(", "),
+      });
     case "hot_path":
-      return `${fmtRate(i.rate_per_sec)} · p95 ${fmtNanos(i.p95_nanos)}`;
+      return m.lists_hot_path({ rate: fmtRate(i.rate_per_sec), p95: fmtNanos(i.p95_nanos) });
     case "waiting":
-      return `${Math.round(i.wait_ratio * 100)}% waiting on ${i.on.map(shortId).join(", ")}`;
+      return m.lists_waiting({
+        percent: Math.round(i.wait_ratio * 100),
+        on: i.on.map(shortId).join(", "),
+      });
     case "parallelisable":
-      return `${i.children.length} sequential children · save ~${fmtNanos(i.saved_nanos)}`;
+      return m.lists_parallelisable({
+        count: i.children.length,
+        saved: fmtNanos(i.saved_nanos),
+      });
     case "io_in_loop":
-      return `${i.effect} at L${i.line}${i.observed_calls_per_parent ? ` · ${i.observed_calls_per_parent.toFixed(1)} calls/parent` : ""}`;
+      return i.observed_calls_per_parent
+        ? m.lists_io_in_loop_calls({
+            effect: i.effect,
+            line: i.line,
+            calls: i.observed_calls_per_parent.toFixed(1),
+          })
+        : m.lists_io_in_loop({ effect: i.effect, line: i.line });
     case "never_observed":
-      return "reachable statically, never seen at runtime";
+      return m.lists_never_observed();
     case "unhandled_values":
-      return `${i.domain}: ${i.missing.join(", ")} fall into the ${i.default} default at L${i.line}`;
+      return m.lists_unhandled_values({
+        domain: i.domain,
+        missing: i.missing.join(", "),
+        fallback: i.default,
+        line: i.line,
+      });
     case "read_then_write":
-      return `reads ${i.table} at L${i.read_line}, ${i.write} it at L${i.write_line} with no transaction or lock`;
+      return m.lists_read_then_write({
+        table: i.table,
+        readLine: i.read_line,
+        write: i.write,
+        writeLine: i.write_line,
+      });
     default:
       return extraFields(i);
   }
@@ -211,16 +245,20 @@ export class TracesPanel {
     this.body = h("div", { class: "panel-body" });
     this.el = h(
       "section",
-      { class: "side-list", hidden: true, "aria-label": "Recent traces" },
+      { class: "side-list", hidden: true, "aria-label": m.lists_traces_title() },
       h(
         "div",
         { class: "drawer-head" },
-        h("span", { class: "drawer-title" }, "Recent traces"),
+        h("span", { class: "drawer-title" }, m.lists_traces_title()),
         h("span", { class: "spacer" }),
         h("button", { class: "ghost small", onclick: () => this.refresh() }, "↻"),
         h(
           "button",
-          { class: "ghost small", "aria-label": "Close traces", onclick: () => this.toggle(false) },
+          {
+            class: "ghost small",
+            "aria-label": m.lists_close_traces(),
+            onclick: () => this.toggle(false),
+          },
           "✕",
         ),
       ),
@@ -248,9 +286,7 @@ export class TracesPanel {
     if (this.el.hidden) return;
     clear(this.body);
     if (!traces.length) {
-      this.body.append(
-        h("p", { class: "muted pad" }, "No traces yet. Point an OTLP exporter at the server."),
-      );
+      this.body.append(h("p", { class: "muted pad" }, m.lists_no_traces()));
       return;
     }
     for (const t of traces) {
@@ -265,7 +301,18 @@ export class TracesPanel {
           h(
             "span",
             { class: "muted small" },
-            `${t.spans[0]?.service ?? ""} · ${fmtMs((t1 - t0) / 1e6)} · ${t.spans.length} spans${errors ? ` · ${errors} errors` : ""}`,
+            errors
+              ? m.lists_trace_meta_errors({
+                  service: t.spans[0]?.service ?? "",
+                  duration: fmtMs((t1 - t0) / 1e6),
+                  count: t.spans.length,
+                  errors,
+                })
+              : m.lists_trace_meta({
+                  service: t.spans[0]?.service ?? "",
+                  duration: fmtMs((t1 - t0) / 1e6),
+                  count: t.spans.length,
+                }),
           ),
           h(
             "span",

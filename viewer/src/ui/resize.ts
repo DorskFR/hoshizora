@@ -1,3 +1,4 @@
+import { m } from "../paraglide/messages.js";
 import { h } from "./dom";
 
 const KEY = "hoshizora.panelWidth";
@@ -28,8 +29,8 @@ export function panelResizer(root: HTMLElement): HTMLElement {
   const handle = h("div", {
     class: "panel-resizer",
     role: "separator",
-    "aria-label": "Resize side panel (double-click to widen)",
-    title: "Drag to resize · double-click to widen for code",
+    "aria-label": m.resize_label(),
+    title: m.resize_title(),
     tabIndex: 0,
   });
   handle.setAttribute("aria-orientation", "vertical");

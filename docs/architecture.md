@@ -91,6 +91,14 @@ Span → node join, in order of preference: `code.*` attributes, span name = qua
 API first: an HTTP JSON API served by the Rust binary (graph, node detail, source, queries,
 live stream). CLI and MCP are thin clients over it.
 
+## Extending
+
+| To support | Add |
+| --- | --- |
+| A language | a tree-sitter grammar and one module implementing `Adapter` in `crates/hoshizora-adapters` |
+| A library (what is a DB call, a spawn, an HTTP client) | rules in `packs/*.toml`, or a directory passed with `--packs` |
+| A web framework's routes | a `[[route]]` rule in the same packs |
+
 ## Known limits
 
 - Dynamic dispatch (traits, interfaces, duck typing) makes name-based call edges fuzzy;

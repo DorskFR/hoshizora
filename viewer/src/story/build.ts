@@ -1,5 +1,6 @@
 import { isTestNode } from "../graph/filters";
 import type { GraphIndex } from "../graph/query";
+import { m } from "../paraglide/messages.js";
 import type {
   Edge,
   Effect,
@@ -34,10 +35,11 @@ const UI_PATH =
 const WORKER_NAME = /daemon|worker|agent|job|queue|supervisor|dispatcher|cron|scheduler/i;
 
 export function laneFor(index: GraphIndex, n: GraphNode): StoryLane {
-  if (n.kind === "table") return { id: "lane:database", label: "Database", kind: "database" };
-  if (n.kind === "topic") return { id: "lane:queue", label: "Queue", kind: "queue" };
+  if (n.kind === "table")
+    return { id: "lane:database", label: m.build_lane_database(), kind: "database" };
+  if (n.kind === "topic") return { id: "lane:queue", label: m.build_lane_queue(), kind: "queue" };
   if (n.kind === "host" || n.kind === "dependency" || n.kind === "route")
-    return { id: "lane:external", label: "External", kind: "external" };
+    return { id: "lane:external", label: m.build_lane_external(), kind: "external" };
   const pkgId = index.packageOf(n.id);
   const pkg = pkgId ? index.node(pkgId) : undefined;
   const name = pkg?.name ?? n.language ?? "code";
@@ -48,7 +50,8 @@ export function laneFor(index: GraphIndex, n: GraphNode): StoryLane {
       : WORKER_NAME.test(name)
         ? "worker"
         : "service";
-  return { id: `lane:${pkgId ?? name}`, label: name, kind };
+  const label = pkg?.name ?? n.language ?? m.build_lane_code();
+  return { id: `lane:${pkgId ?? name}`, label, kind };
 }
 
 function significant(n: GraphNode): boolean {
@@ -59,15 +62,15 @@ function linkLabel(e: Edge, to: GraphNode | undefined): string | null {
   const name = to?.name ?? e.to;
   switch (e.kind) {
     case "requests":
-      return to?.kind === "route" ? name : `request ${name}`;
+      return to?.kind === "route" ? name : m.build_link_request({ name });
     case "reads":
-      return `read ${name}`;
+      return m.build_link_read({ name });
     case "writes":
-      return `write ${name}`;
+      return m.build_link_write({ name });
     case "publishes":
-      return `publish ${name}`;
+      return m.build_link_publish({ name });
     case "spawns":
-      return "spawn";
+      return m.build_link_spawn();
     default:
       return null;
   }

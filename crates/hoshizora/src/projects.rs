@@ -3,6 +3,7 @@
 //! that reindexes an opted-in git project when its tracked ref moves.
 
 use std::future::Future;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -14,7 +15,9 @@ use hoshizora_model::api::{
     AddProject, DiskSpace, Project, ProjectSource, ProjectStatus, ProjectStorage, PurgeReport,
     Purged, SeenVersion, Storage, UpdateProject,
 };
+use hoshizora_model::clock::Clock;
 use hoshizora_runtime::RuntimeConfig;
+use tokio::sync::watch;
 
 use crate::git::{self, GitOptions};
 use crate::queries::GraphQueries;
@@ -86,6 +89,34 @@ pub struct AppState<Q: GraphQueries> {
     /// Clone + index jobs run one at a time: indexing a large repository is memory heavy.
     index_slot: tokio::sync::Mutex<()>,
     refresh_slot: tokio::sync::Mutex<()>,
+    clock: Arc<dyn Clock>,
+    changes: watch::Sender<u64>,
+}
+
+/// Write access to the registry; dropping it wakes [`AppState::wait_until`].
+struct RegistryWrite<'a, Q: GraphQueries> {
+    guard: RwLockWriteGuard<'a, Vec<ProjectEntry<Q>>>,
+    changes: &'a watch::Sender<u64>,
+}
+
+impl<Q: GraphQueries> Deref for RegistryWrite<'_, Q> {
+    type Target = Vec<ProjectEntry<Q>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<Q: GraphQueries> DerefMut for RegistryWrite<'_, Q> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<Q: GraphQueries> Drop for RegistryWrite<'_, Q> {
+    fn drop(&mut self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
 }
 
 impl<Q: GraphQueries> AppState<Q> {
@@ -94,8 +125,9 @@ impl<Q: GraphQueries> AppState<Q> {
         indexer: Indexer,
         config: RuntimeConfig,
         git: GitOptions,
+        clock: Arc<dyn Clock>,
     ) -> Arc<Self> {
-        Self::with_remote(data_dir, indexer, config, git, Arc::new(GitRemote))
+        Self::with_remote(data_dir, indexer, config, git, Arc::new(GitRemote), clock)
     }
 
     pub fn with_remote(
@@ -104,6 +136,7 @@ impl<Q: GraphQueries> AppState<Q> {
         config: RuntimeConfig,
         git: GitOptions,
         remote: Arc<dyn Remote>,
+        clock: Arc<dyn Clock>,
     ) -> Arc<Self> {
         Arc::new(Self {
             data_dir,
@@ -114,7 +147,20 @@ impl<Q: GraphQueries> AppState<Q> {
             projects: RwLock::new(Vec::new()),
             index_slot: tokio::sync::Mutex::new(()),
             refresh_slot: tokio::sync::Mutex::new(()),
+            clock,
+            changes: watch::Sender::new(0),
         })
+    }
+
+    /// Waits until `done` holds for the project list, rechecking after every registry write.
+    #[cfg(test)]
+    pub async fn wait_until(&self, done: impl Fn(&[Project]) -> bool) {
+        let mut changes = self.changes.subscribe();
+        while !done(&self.list()) {
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     fn registry_path(&self) -> PathBuf {
@@ -133,8 +179,11 @@ impl<Q: GraphQueries> AppState<Q> {
         self.projects.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn write(&self) -> RwLockWriteGuard<'_, Vec<ProjectEntry<Q>>> {
-        self.projects.write().unwrap_or_else(|e| e.into_inner())
+    fn write(&self) -> RegistryWrite<'_, Q> {
+        RegistryWrite {
+            guard: self.projects.write().unwrap_or_else(|e| e.into_inner()),
+            changes: &self.changes,
+        }
     }
 
     pub fn list(&self) -> Vec<Project> {
@@ -223,8 +272,13 @@ impl<Q: GraphQueries> AppState<Q> {
                     let stale = graph.meta.indexer != hoshizora_core::INDEXER_VERSION;
                     project.status = ProjectStatus::Ready;
                     project.error = None;
-                    let state = ProjectState::new(Q::from_graph(graph), root, self.config.clone());
-                    fill_counts(&mut project, &state);
+                    let state = ProjectState::new(
+                        Q::from_graph(graph),
+                        root,
+                        self.config.clone(),
+                        Arc::clone(&self.clock),
+                    );
+                    fill_counts(&mut project, &state, self.clock.as_ref());
                     let id = project.id.clone();
                     self.write().push(ProjectEntry {
                         project,
@@ -280,10 +334,10 @@ impl<Q: GraphQueries> AppState<Q> {
         root: PathBuf,
         position: Option<usize>,
     ) -> Project {
-        let state = ProjectState::new(queries, root, self.config.clone());
+        let state = ProjectState::new(queries, root, self.config.clone(), Arc::clone(&self.clock));
         project.status = ProjectStatus::Ready;
         project.error = None;
-        fill_counts(&mut project, &state);
+        fill_counts(&mut project, &state, self.clock.as_ref());
         let stored = self.graph_path(&project.id);
         if !stored.exists()
             && let Err(e) = stored
@@ -455,10 +509,7 @@ impl<Q: GraphQueries> AppState<Q> {
     /// version queues a remote check so a git project without a declared ref can move to the
     /// matching tag.
     pub fn note_version(self: &Arc<Self>, id: &str, version: &str) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = self.clock.now_unix_secs();
         let Some(changed) = self.observe_version(id, version, now) else {
             return;
         };
@@ -810,9 +861,15 @@ impl<Q: GraphQueries> AppState<Q> {
         let graph_path = self.graph_path(id);
         let index_root = root.clone();
         let config = self.config.clone();
+        let clock = Arc::clone(&self.clock);
         let state = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let graph = indexer(&index_root, &graph_path)?;
-            Ok(ProjectState::new(Q::from_graph(graph), index_root, config))
+            Ok(ProjectState::new(
+                Q::from_graph(graph),
+                index_root,
+                config,
+                clock,
+            ))
         })
         .await
         .context("index task panicked")??;
@@ -828,8 +885,8 @@ impl<Q: GraphQueries> AppState<Q> {
         entry.project.error = None;
         entry.project.commit = commit;
         entry.project.indexed_ref = indexed_ref;
-        entry.project.indexed_at = Some(rfc3339_now());
-        fill_counts(&mut entry.project, &state);
+        entry.project.indexed_at = Some(self.clock.now_rfc3339());
+        fill_counts(&mut entry.project, &state, self.clock.as_ref());
         entry.state = Some(state);
         drop(projects);
         self.persist();
@@ -969,12 +1026,12 @@ fn initial_status(source: &ProjectSource) -> ProjectStatus {
     }
 }
 
-fn fill_counts<Q: GraphQueries>(project: &mut Project, state: &ProjectState<Q>) {
+fn fill_counts<Q: GraphQueries>(project: &mut Project, state: &ProjectState<Q>, clock: &dyn Clock) {
     let graph = state.queries.graph();
     project.nodes = graph.nodes.len();
     project.edges = graph.edges.len();
     if project.indexed_at.is_none() {
-        project.indexed_at = Some(rfc3339_now());
+        project.indexed_at = Some(clock.now_rfc3339());
     }
 }
 
@@ -1096,45 +1153,13 @@ impl<Q: GraphQueries> AppState<Q> {
     }
 }
 
-pub fn rfc3339_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    rfc3339(secs)
-}
-
-/// UTC timestamp with second precision (Howard Hinnant's civil-from-days).
-pub fn rfc3339(unix_secs: u64) -> String {
-    let days = i64::try_from(unix_secs / 86_400).unwrap_or(0);
-    let rem = unix_secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn rfc3339_known_instants() {
-        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
-        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
-        assert_eq!(rfc3339(1_761_868_799), "2025-10-30T23:59:59Z");
+    fn unique() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     }
 
     fn git_spec(url: &str, r#ref: Option<&str>, name: Option<&str>) -> ProjectSpec {
@@ -1216,10 +1241,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "hoshizora-configured-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            unique()
         ));
         let work = dir.join("work");
         std::fs::create_dir_all(work.join("src")).unwrap();
@@ -1257,6 +1279,7 @@ mod tests {
                     timeout: Some(std::time::Duration::from_secs(60)),
                     ..Default::default()
                 },
+                fake_clock(),
             )
         };
         let url = format!("file://{}", work.display());
@@ -1292,16 +1315,7 @@ mod tests {
         assert!(
             matches!(&listed[0].source, ProjectSource::Git { r#ref: Some(r), .. } if r == "main")
         );
-        for _ in 0..400 {
-            if state
-                .list()
-                .iter()
-                .all(|p| matches!(p.status, ProjectStatus::Ready | ProjectStatus::Failed))
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        settle(&state).await;
         for p in state.list() {
             assert_eq!(p.status, ProjectStatus::Ready, "{:?}", p.error);
             assert!(p.nodes > 0);
@@ -1339,16 +1353,7 @@ mod tests {
             "graphs from another version are rebuilt"
         );
         assert!(upgraded.get(&ids[0]).is_some());
-        for _ in 0..400 {
-            if upgraded
-                .list()
-                .iter()
-                .all(|p| matches!(p.status, ProjectStatus::Ready | ProjectStatus::Failed))
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        settle(&upgraded).await;
         for id in &ids {
             let graph = hoshizora_core::load(&upgraded.graph_path(id)).unwrap();
             assert_eq!(graph.meta.indexer, hoshizora_core::INDEXER_VERSION);
@@ -1402,10 +1407,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "hoshizora-remote-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            unique()
         ));
         AppState::with_remote(
             dir,
@@ -1416,7 +1418,25 @@ mod tests {
                 ..Default::default()
             },
             remote,
+            fake_clock(),
         )
+    }
+
+    async fn settle<Q: GraphQueries>(state: &AppState<Q>) {
+        let settled = |list: &[Project]| {
+            list.iter()
+                .all(|p| matches!(p.status, ProjectStatus::Ready | ProjectStatus::Failed))
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            state.wait_until(settled),
+        )
+        .await
+        .expect("projects never settled");
+    }
+
+    fn fake_clock() -> Arc<dyn Clock> {
+        Arc::new(hoshizora_model::clock::FakeClock::at_secs(1_800_000_000))
     }
 
     /// A ready git project at `commit`, inserted without cloning anything.
