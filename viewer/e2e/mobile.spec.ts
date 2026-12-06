@@ -56,6 +56,7 @@ for (const width of [390, 360]) {
 
     test("toolbar controls are touch sized", async ({ page }) => {
       await page.goto(PAGES.map);
+      await page.locator(".toolbar select").first().waitFor();
       const sizes = await page
         .locator(".toolbar button, .toolbar select, .toolbar input")
         .evaluateAll((els) =>
