@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use hoshizora_model::Language;
+use hoshizora_model::manifest::{is_regular_file, read_manifest};
 
 pub fn module_path(root: &Path, rel: &str, language: Language) -> String {
     match language {
@@ -30,7 +31,7 @@ fn strip_extension(rel: &str) -> String {
 fn nearest(root: &Path, rel: &str, marker: &str) -> Option<PathBuf> {
     let mut dir = Path::new(rel).parent().map(Path::to_path_buf);
     while let Some(d) = dir {
-        if root.join(&d).join(marker).is_file() {
+        if is_regular_file(&root.join(&d).join(marker)) {
             return Some(d);
         }
         dir = d.parent().map(Path::to_path_buf);
@@ -44,7 +45,7 @@ fn nearest(root: &Path, rel: &str, marker: &str) -> Option<PathBuf> {
 fn rust(root: &Path, rel: &str) -> String {
     let (crate_dir, crate_name) = nearest(root, rel, "Cargo.toml")
         .and_then(|d| {
-            let toml = std::fs::read_to_string(root.join(&d).join("Cargo.toml")).ok()?;
+            let toml = read_manifest(&root.join(&d).join("Cargo.toml"))?;
             let name = package_name(&toml)?;
             Some((d, name))
         })
@@ -123,8 +124,7 @@ fn go(root: &Path, rel: &str) -> String {
     let Some(mod_dir) = nearest(root, rel, "go.mod") else {
         return dir.to_string_lossy().into_owned();
     };
-    let module = std::fs::read_to_string(root.join(&mod_dir).join("go.mod"))
-        .ok()
+    let module = read_manifest(&root.join(&mod_dir).join("go.mod"))
         .and_then(|s| {
             s.lines().find_map(|l| {
                 l.trim()
