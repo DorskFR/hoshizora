@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{FromRequestParts, Query, RawPathParams, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, RawPathParams, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -199,11 +199,17 @@ pub fn router_with<Q: GraphQueries + 'static>(state: Arc<AppState<Q>>, ui: UiCon
         .route("/api/config", get(move || async move { Json(ui) }))
         .route("/api/runtime/stream", get(stream::<Q>))
         .route("/api/projects/{project}/runtime/stream", get(stream::<Q>))
-        .route("/v1/traces", post(traces_ingest::<Q>))
+        .route(
+            "/v1/traces",
+            post(traces_ingest::<Q>).layer(DefaultBodyLimit::max(OTLP_MAX_BODY_BYTES)),
+        )
         .fallback(static_assets)
         .layer(cors())
         .with_state(state)
 }
+
+/// Compressed (wire) size; `otlp::MAX_DECODED_BYTES` bounds what a gzip body may inflate to.
+const OTLP_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Every graph/query/runtime route under `prefix`, resolved against that project's graph.
 fn project_routes<Q: GraphQueries + 'static>(prefix: &str) -> Router<Arc<AppState<Q>>> {
@@ -285,6 +291,14 @@ impl AppError {
     pub fn bad_request(msg: impl ToString) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            message: msg.to_string(),
+            project_status: None,
+        }
+    }
+
+    pub fn payload_too_large(msg: impl ToString) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
             message: msg.to_string(),
             project_status: None,
         }
@@ -735,6 +749,9 @@ async fn traces_ingest<Q: GraphQueries>(
         Ok(spans) => spans,
         Err(e) => {
             tracing::warn!(error = %e, "rejected OTLP export");
+            if e.is::<otlp::BodyTooLarge>() {
+                return AppError::payload_too_large(e).into_response();
+            }
             return AppError::bad_request(e).into_response();
         }
     };
@@ -1924,6 +1941,28 @@ mod tests {
             .await
             .unwrap()
             .status()
+    }
+
+    #[tokio::test]
+    async fn otlp_rejects_gzip_bomb_and_oversized_body_with_413() {
+        use std::io::Read;
+        let (app, _) = app();
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::copy(
+            &mut std::io::repeat(0).take(otlp::MAX_DECODED_BYTES + 1),
+            &mut enc,
+        )
+        .unwrap();
+        let bomb = enc.finish().unwrap();
+        assert!(bomb.len() < OTLP_MAX_BODY_BYTES);
+        assert_eq!(
+            post_to(&app, "/v1/traces", &[("content-encoding", "gzip")], bomb).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            post_to(&app, "/v1/traces", &[], vec![0; OTLP_MAX_BODY_BYTES + 1]).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
     }
 
     #[tokio::test]
