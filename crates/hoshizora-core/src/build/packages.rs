@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use hoshizora_model::manifest::read_manifest;
 use hoshizora_model::{Effects, FileFacts, Language, Node, NodeKind};
 
 use super::Ctx;
@@ -86,7 +87,7 @@ pub(crate) fn library_entries(ctx: &Ctx, root: &Path) -> Vec<usize> {
         } else {
             format!("{dir}/")
         };
-        let Ok(text) = std::fs::read_to_string(root.join(&base).join("package.json")) else {
+        let Some(text) = read_manifest(&root.join(&base).join("package.json")) else {
             continue;
         };
         let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -141,7 +142,7 @@ pub(crate) fn python_entry_points(ctx: &Ctx, root: &Path) -> Vec<usize> {
     dirs.dedup();
     let mut out = Vec::new();
     for dir in dirs {
-        let Ok(text) = std::fs::read_to_string(root.join(dir).join("pyproject.toml")) else {
+        let Some(text) = read_manifest(&root.join(dir).join("pyproject.toml")) else {
             continue;
         };
         let mut in_scripts = false;
