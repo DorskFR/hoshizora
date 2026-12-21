@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -490,7 +491,13 @@ async fn node_detail<Q: GraphQueries>(
         .clone();
     let source = match (&node.file, node.span) {
         (Some(file), Some(span)) => {
-            read_source(&state.root, file, span.start_line, span.end_line).ok()
+            let (root, file) = (state.root.clone(), file.clone());
+            tokio::task::spawn_blocking(move || {
+                read_source(&root, &file, span.start_line, span.end_line).ok()
+            })
+            .await
+            .ok()
+            .flatten()
         }
         _ => None,
     };
@@ -530,13 +537,21 @@ async fn source<Q: GraphQueries>(
     if !state.root.exists() {
         return Err(AppError::gone(SOURCE_UNAVAILABLE));
     }
-    read_source(&state.root, &p.file, start, end).map(Json)
+    let root = state.root.clone();
+    tokio::task::spawn_blocking(move || read_source(&root, &p.file, start, end))
+        .await
+        .map_err(|_| AppError::internal("source read failed"))?
+        .map(Json)
 }
 
 pub const SOURCE_UNAVAILABLE: &str =
     "source not available: the project's checkout is missing (purged clone); reindex to restore it";
 
-/// Reads lines `start..=end` (1-based) of `file`, which must stay inside `root`.
+/// Larger files are refused rather than read: the whole file is buffered to slice lines.
+pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Reads lines `start..=end` (1-based) of `file`, which must stay inside `root` and outside `.git`.
+/// Blocking: call from `spawn_blocking`.
 pub fn read_source(root: &Path, file: &str, start: u32, end: u32) -> Result<Source, AppError> {
     let rel = Path::new(file);
     if rel.is_absolute()
@@ -556,7 +571,35 @@ pub fn read_source(root: &Path, file: &str, start: u32, end: u32) -> Result<Sour
     if !full.starts_with(&root_canon) {
         return Err(bad_request("file escapes the indexed root"));
     }
-    let text = std::fs::read_to_string(&full).map_err(|_| not_found("file"))?;
+    if full
+        .strip_prefix(&root_canon)
+        .ok()
+        .and_then(|r| r.components().next())
+        .is_some_and(|c| c.as_os_str() == ".git")
+    {
+        return Err(bad_request("file must not be inside .git"));
+    }
+    let too_large = || {
+        AppError::payload_too_large(format!(
+            "file exceeds the {MAX_SOURCE_BYTES}-byte source limit"
+        ))
+    };
+    let handle = std::fs::File::open(&full).map_err(|_| not_found("file"))?;
+    let meta = handle.metadata().map_err(|_| not_found("file"))?;
+    if !meta.is_file() {
+        return Err(not_found("file"));
+    }
+    if meta.len() > MAX_SOURCE_BYTES {
+        return Err(too_large());
+    }
+    let mut text = String::new();
+    handle
+        .take(MAX_SOURCE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| not_found("file"))?;
+    if text.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(too_large());
+    }
     let lines: Vec<&str> = text.lines().collect();
     let total = u32::try_from(lines.len()).unwrap_or(u32::MAX);
     let end = end.min(total);
@@ -1287,6 +1330,27 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, _) = get_json(&app, "/api/source?file=missing.rs").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn source_refuses_oversized_files_and_git_internals() {
+        let (app, state) = app();
+        let big = std::fs::File::create(state.root.join("dump.sql")).unwrap();
+        big.set_len(MAX_SOURCE_BYTES + 1).unwrap();
+        let (status, _) = get_json(&app, "/api/source?file=dump.sql&start=1&end=1").await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+        std::fs::create_dir_all(state.root.join(".git")).unwrap();
+        std::fs::write(state.root.join(".git/config"), "[core]").unwrap();
+        std::os::unix::fs::symlink(state.root.join(".git"), state.root.join("g")).unwrap();
+        for bad in [".git/config", "./.git/config", "g/config"] {
+            let (status, _) = get_json(
+                &app,
+                &format!("/api/source?file={}", bad.replace('/', "%2F")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
     }
 
     fn kv(key: &str, value: &str) -> KeyValue {
