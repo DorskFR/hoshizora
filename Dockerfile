@@ -12,7 +12,8 @@ COPY . .
 COPY --from=viewer /src/viewer/dist viewer/dist
 RUN cargo build --release -p hoshizora
 
-FROM ghcr.io/dorskfr/base-alpine:3.24@sha256:c1dea1d83bb3467df8b4bf10e51f5b9f289cfe14b7dfa54e66cb1f4c1fc81c8e
+FROM ghcr.io/dorskfr/base-alpine:3.24@sha256:b5b9b51ece2713a2b5e5dc1b93a5422f62885d0b811ae1ee6cf8865bd8a5fdb6
+USER root
 RUN apk add --no-cache git \
     && git config --system --add safe.directory '*' \
     && adduser -D -u 10001 hoshizora \
