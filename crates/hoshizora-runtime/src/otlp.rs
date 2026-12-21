@@ -13,6 +13,20 @@ use prost::Message;
 pub const CONTENT_TYPE_PROTOBUF: &str = "application/x-protobuf";
 pub const CONTENT_TYPE_JSON: &str = "application/json";
 
+/// Deflate reaches about 1000:1, so the compressed body limit alone does not bound memory.
+pub const MAX_DECODED_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct BodyTooLarge;
+
+impl std::fmt::Display for BodyTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "decompressed body exceeds {MAX_DECODED_BYTES} bytes")
+    }
+}
+
+impl std::error::Error for BodyTooLarge {}
+
 /// Decodes an OTLP/HTTP export body according to its `Content-Type` and `Content-Encoding`.
 pub fn decode(
     content_type: &str,
@@ -23,8 +37,12 @@ pub fn decode(
         Some(enc) if enc == "gzip" || enc == "x-gzip" => {
             let mut out = Vec::new();
             flate2::read::GzDecoder::new(body)
+                .take(MAX_DECODED_BYTES + 1)
                 .read_to_end(&mut out)
                 .context("gzip body")?;
+            if out.len() as u64 > MAX_DECODED_BYTES {
+                return Err(BodyTooLarge.into());
+            }
             out
         }
         Some(enc) if enc.is_empty() || enc == "identity" => body.to_vec(),
@@ -286,6 +304,24 @@ mod tests {
         let spans = decode("application/x-protobuf", Some("gzip"), &gz).unwrap();
         assert_eq!(spans.len(), 2);
         assert!(decode("application/x-protobuf", Some("br"), &gz).is_err());
+    }
+
+    fn gzip_zeros(len: u64) -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::copy(&mut std::io::repeat(0).take(len), &mut enc).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn gzip_bomb_is_rejected_at_the_decoded_cap() {
+        let bomb = gzip_zeros(MAX_DECODED_BYTES + 1);
+        assert!(bomb.len() < 64 * 1024, "{} compressed bytes", bomb.len());
+        let err = decode("application/x-protobuf", Some("gzip"), &bomb).unwrap_err();
+        assert!(err.is::<BodyTooLarge>(), "{err:#}");
+
+        let at_cap = gzip_zeros(MAX_DECODED_BYTES);
+        let err = decode("application/x-protobuf", Some("gzip"), &at_cap).unwrap_err();
+        assert!(!err.is::<BodyTooLarge>(), "{err:#}");
     }
 
     #[test]
