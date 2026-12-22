@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, RawPathParams, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, RawPathParams, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
@@ -200,21 +201,23 @@ pub fn router_with<Q: GraphQueries + 'static>(state: Arc<AppState<Q>>, ui: UiCon
         .route("/api/config", get(move || async move { Json(ui) }))
         .route("/api/runtime/stream", get(stream::<Q>))
         .route("/api/projects/{project}/runtime/stream", get(stream::<Q>))
-        .merge(otlp_routes::<Q>())
         .fallback(static_assets)
-        .layer(cors())
+        .layer(middleware::from_fn(refuse_cross_site_writes))
+        .merge(otlp_routes::<Q>())
         .with_state(state)
 }
 
 /// The OTLP port is reachable by every span sender, so it must never serve the API.
 pub fn otlp_router<Q: GraphQueries + 'static>(state: Arc<AppState<Q>>) -> Router {
-    otlp_routes::<Q>().layer(cors()).with_state(state)
+    otlp_routes::<Q>().with_state(state)
 }
 
 fn otlp_routes<Q: GraphQueries + 'static>() -> Router<Arc<AppState<Q>>> {
     Router::new().route(
         "/v1/traces",
-        post(traces_ingest::<Q>).layer(DefaultBodyLimit::max(OTLP_MAX_BODY_BYTES)),
+        post(traces_ingest::<Q>)
+            .layer(DefaultBodyLimit::max(OTLP_MAX_BODY_BYTES))
+            .layer(span_cors()),
     )
 }
 
@@ -250,14 +253,42 @@ async fn version() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "version": env!("CARGO_PKG_VERSION") }))
 }
 
-/// Browser OTel exporters send credentials, which a wildcard origin would make the browser reject.
-fn cors() -> CorsLayer {
+/// Lets web pages of any origin export spans. Browser OTel exporters send credentials, which a
+/// wildcard origin would make the browser reject. Only for the span route, whose answers carry
+/// no data: on `/api` it would let any site read private source with the visitor's credentials.
+fn span_cors() -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::mirror_request())
         .allow_credentials(true)
         .allow_headers(AllowHeaders::mirror_request())
-        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_methods([Method::POST])
         .max_age(Duration::from_secs(3600))
+}
+
+/// A page of another origin can send a body-less POST such as `/api/purge` without a CORS
+/// preflight, with the visitor's client certificate. Clients that are not browsers send neither
+/// header and pass.
+async fn refuse_cross_site_writes(req: Request, next: Next) -> Response {
+    if !req.method().is_safe() && is_cross_site(req.headers()) {
+        return AppError::forbidden("cross-site requests may not change anything").into_response();
+    }
+    next.run(req).await
+}
+
+fn is_cross_site(headers: &HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return site != "same-origin" && site != "none";
+    }
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return false;
+    };
+    let origin_host = origin
+        .to_str()
+        .ok()
+        .and_then(|o| o.split_once("://"))
+        .map(|(_, host)| host);
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    origin_host.is_none() || origin_host != host
 }
 
 /// Every second while the server runs: restores saved aggregates into projects that have not
@@ -301,6 +332,14 @@ impl AppError {
     pub fn bad_request(msg: impl ToString) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            message: msg.to_string(),
+            project_status: None,
+        }
+    }
+
+    pub fn forbidden(msg: impl ToString) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
             message: msg.to_string(),
             project_status: None,
         }
@@ -1638,26 +1677,106 @@ mod tests {
         let methods = res.headers()[header::ACCESS_CONTROL_ALLOW_METHODS]
             .to_str()
             .unwrap();
-        for m in ["GET", "POST", "OPTIONS"] {
-            assert!(methods.contains(m), "{methods}");
-        }
+        assert_eq!(methods, "POST");
 
         let res = app
             .oneshot(
-                Request::get("/api/graph")
+                Request::post("/v1/traces")
                     .header(header::ORIGIN, "http://localhost:5173")
+                    .header("sec-fetch-site", "cross-site")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(
             res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
             "http://localhost:5173"
         );
+    }
+
+    #[tokio::test]
+    async fn other_origins_get_no_cors_headers_outside_the_span_route() {
+        let (app, _) = app();
+        for (method, uri) in [
+            ("GET", "/api/projects"),
+            ("GET", "/api/source?file=src/lib.rs"),
+            ("GET", "/api/config"),
+            ("GET", "/healthz"),
+            ("OPTIONS", "/api/projects"),
+            ("OPTIONS", "/api/projects/fake"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::ORIGIN, "https://evil.example")
+                        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "DELETE")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            for name in [
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+            ] {
+                assert!(!res.headers().contains_key(&name), "{method} {uri} {name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_site_writes_are_refused() {
+        let (app, _) = app();
+        let send = |method: &str, uri: &str, headers: &[(&str, &str)]| {
+            let mut req = Request::builder().method(method).uri(uri);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            let res = app.clone().oneshot(req.body(Body::empty()).unwrap());
+            async move { res.await.unwrap().status() }
+        };
+        for headers in [
+            &[("sec-fetch-site", "cross-site")][..],
+            &[("sec-fetch-site", "same-site")],
+            &[("origin", "https://evil.example"), ("host", "map.example")],
+            &[("origin", "null"), ("host", "map.example")],
+        ] {
+            for (method, uri) in [
+                ("POST", "/api/purge"),
+                ("POST", "/api/projects/fake/purge"),
+                ("POST", "/api/projects/fake/reindex"),
+                ("POST", "/api/projects"),
+                ("PATCH", "/api/projects/fake"),
+                ("DELETE", "/api/projects/fake"),
+            ] {
+                assert_eq!(
+                    send(method, uri, headers).await,
+                    StatusCode::FORBIDDEN,
+                    "{method} {uri} {headers:?}"
+                );
+            }
+        }
+        for headers in [
+            &[][..],
+            &[("sec-fetch-site", "same-origin")],
+            &[("sec-fetch-site", "none")],
+            &[("origin", "https://map.example"), ("host", "map.example")],
+        ] {
+            assert_eq!(
+                send("POST", "/api/purge", headers).await,
+                StatusCode::OK,
+                "{headers:?}"
+            );
+        }
         assert_eq!(
-            res.headers()[header::ACCESS_CONTROL_ALLOW_CREDENTIALS],
-            "true"
+            send("GET", "/api/graph", &[("sec-fetch-site", "cross-site")]).await,
+            StatusCode::OK
         );
     }
 

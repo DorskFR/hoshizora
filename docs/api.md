@@ -4,6 +4,11 @@ Served by `hoshizora serve` on `127.0.0.1:7317`. The standard OTLP/HTTP port `43
 serves only `POST /v1/traces`, so stock SDKs export to it with no configuration. All bodies are
 JSON; types live in `crates/hoshizora-model`.
 
+Web pages of other origins can only post spans: `/v1/traces` answers CORS requests from any
+origin, no other route does. A `POST`, `PATCH` or `DELETE` that a browser marks as coming from
+another origin (`Sec-Fetch-Site`, else `Origin` against `Host`) gets `403`; clients that send
+neither header, such as `curl`, are not affected.
+
 ## Server
 
 | Endpoint | Response |
