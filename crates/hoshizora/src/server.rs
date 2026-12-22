@@ -1060,6 +1060,10 @@ mod tests {
                         .is_some_and(|s| s.start_line <= line && line <= s.end_line)
             })
         }
+        fn code_function_at(&self, file: &str, line: u32) -> Option<&Node> {
+            self.function_at(file, line)
+                .filter(|n| n.name != "<module>")
+        }
         fn functions_named(&self, name: &str) -> Vec<&Node> {
             self.graph
                 .nodes

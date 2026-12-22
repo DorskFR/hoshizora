@@ -24,6 +24,9 @@ impl NodeLookup for NoGraph {
     fn function_at(&self, _: &str, _: u32) -> Option<&Node> {
         None
     }
+    fn code_function_at(&self, _: &str, _: u32) -> Option<&Node> {
+        None
+    }
     fn functions_named(&self, _: &str) -> Vec<&Node> {
         Vec::new()
     }

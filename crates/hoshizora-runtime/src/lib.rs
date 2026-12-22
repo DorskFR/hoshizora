@@ -22,7 +22,10 @@ pub use store::{Trace, TraceStore};
 pub trait NodeLookup: Send + Sync {
     fn node(&self, id: &str) -> Option<&Node>;
     /// Innermost function whose span contains `line` in the graph-relative `file`.
+    /// Top-level code maps to the file's `<module>` node.
     fn function_at(&self, file: &str, line: u32) -> Option<&Node>;
+    /// [`Self::function_at`] without the `<module>` node that spans the whole file.
+    fn code_function_at(&self, file: &str, line: u32) -> Option<&Node>;
     /// Functions whose qualified or short name equals `name`.
     fn functions_named(&self, name: &str) -> Vec<&Node>;
     fn nodes(&self) -> &[Node];
@@ -34,6 +37,9 @@ impl<T: NodeLookup + ?Sized> NodeLookup for Arc<T> {
     }
     fn function_at(&self, file: &str, line: u32) -> Option<&Node> {
         (**self).function_at(file, line)
+    }
+    fn code_function_at(&self, file: &str, line: u32) -> Option<&Node> {
+        (**self).code_function_at(file, line)
     }
     fn functions_named(&self, name: &str) -> Vec<&Node> {
         (**self).functions_named(name)
