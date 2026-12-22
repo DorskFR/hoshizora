@@ -3,9 +3,9 @@
 	"findings": {
 		"src/styles.css": {
 			"breakpoints": 2,
-			"no-raw-color": 72,
+			"no-raw-color": 32,
 			"no-raw-font": 2,
-			"spacing-scale": 157
+			"spacing-scale": 54
 		}
 	}
 }

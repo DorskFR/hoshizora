@@ -1,11 +1,19 @@
 import "./app.css";
-import { mount } from "svelte";
+import { mount, unmount } from "svelte";
 import { type Backend, createProjects, type ProjectsApi } from "./api";
 import { startFeedback } from "./chrome";
+import Drawer from "./drawer/Drawer.svelte";
+import { DrawerModel } from "./drawer/drawer.svelte";
+import FlowPicker from "./flows/FlowPicker.svelte";
+import { PickerModel } from "./flows/picker.svelte";
 import { FLOW, IMPACT } from "./graph/colors";
 import { buildView, containersToExpand } from "./graph/lod";
 import { GraphIndex } from "./graph/query";
+import type { ColorBy } from "./graph/scene";
 import { Scene } from "./graph/scene";
+import Home from "./home/Home.svelte";
+import { HomeModel } from "./home/home.svelte";
+import Legend from "./legend/Legend.svelte";
 import { InsightsModel, TracesModel } from "./panels/lists.svelte";
 import { NodeModel } from "./panels/node.svelte";
 import SidePanels from "./panels/SidePanels.svelte";
@@ -14,6 +22,8 @@ import { formatRoute, parseRoute, type Route } from "./router";
 import { SpanTracker, scheduleReplay } from "./runtime/tracker";
 import { type HeatMetric, Store } from "./state";
 import { storyFromFlow } from "./story/build";
+import Toolbar from "./toolbar/Toolbar.svelte";
+import { ToolbarModel } from "./toolbar/toolbar.svelte";
 import type {
   Edge,
   Insight,
@@ -25,13 +35,8 @@ import type {
   TraceSummary,
 } from "./types";
 import { fmtMs, h, shortId } from "./ui/dom";
-import { Drawer } from "./ui/drawer";
-import { EntrypointPicker } from "./ui/entrypoints";
-import { ProjectHome } from "./ui/home";
-import { Legend } from "./ui/legend";
 import { panelResizer } from "./ui/resize";
 import { StoryView } from "./ui/story";
-import { Toolbar } from "./ui/toolbar";
 
 interface Mounted {
   applyRoute(r: Route): void;
@@ -80,17 +85,18 @@ async function boot(app: HTMLElement): Promise<void> {
     await open(initial);
     return;
   }
-  const view = new ProjectHome(projects, (id) => {
+  const openProject = (id: string) => {
     const route: Route = { project: id, view: "map", node: null };
-    view.stop();
-    view.el.remove();
+    void unmount(view);
     shown.home = false;
     shown.project = id;
     location.hash = formatRoute(route);
     void open(route);
+  };
+  const view = mount(Home, {
+    target: app,
+    props: { model: new HomeModel(projects, openProject), onopen: openProject },
   });
-  app.append(view.el);
-  await view.start();
 }
 
 async function waitUntilReady(
@@ -206,8 +212,11 @@ async function mountProject(
     location.hash = formatRoute({ ...r, project: projectId });
   };
   const openStory = (id: string) => go({ view: "story", node: id });
-  const drawer = new Drawer(store);
-  const picker = new EntrypointPicker(store.index, openStory, (id) => store.select(id));
+  const drawer = new DrawerModel();
+  const picker = new PickerModel(store.index);
+  const browseFlows = () => {
+    picker.open = true;
+  };
   const story = new StoryView(store.index, {
     select: (id) => store.select(id),
     close: () => go({ view: "map", node: store.selected }),
@@ -225,26 +234,47 @@ async function mountProject(
       traces,
       onstory: openStory,
       onimpact: (id: string) => startImpact(id),
-      onflows: () => picker.open(),
+      onflows: browseFlows,
       oninsight: (i: Insight) => pickInsight(i),
       ontrace: (t: TraceSummary) => replayTrace(t),
     },
   });
-  const legend = new Legend(store, (mode) => scene.setColorBy(mode));
-  const toolbar = new Toolbar(store, {
-    runtime: (on) => setRuntime(on),
-    heat: (metric) => setHeat(metric),
-    togglePanel: (name) => (name === "insights" ? insights.toggle() : traces.toggle()),
-    zoomToFit: () => scene.zoomToFit(),
-    story: openStory,
-    browseFlows: () => picker.open(),
-    home: ctx.multi
-      ? () => {
-          location.hash = "#/";
-        }
-      : null,
+  const bar = new ToolbarModel(store);
+  const toolbar = mount(Toolbar, {
+    target: app,
+    props: {
+      model: bar,
+      project: store.projectName,
+      onhome: ctx.multi
+        ? () => {
+            location.hash = "#/";
+          }
+        : null,
+      onflows: browseFlows,
+      onpick: (id: string) => store.select(id),
+      onstory: openStory,
+      onruntime: (on: boolean) => setRuntime(on),
+      onheat: (metric: HeatMetric) => setHeat(metric),
+      oninsights: () => void insights.toggle(),
+      ontraces: () => void traces.toggle(),
+      onfit: () => scene.zoomToFit(),
+    },
+  }) as { focusSearch(): void };
+  app.append(story.el, right);
+  mount(Legend, {
+    target: app,
+    props: { store, oncolor: (mode: ColorBy) => scene.setColorBy(mode) },
   });
-  app.append(toolbar.el, story.el, right, legend.el, drawer.el, picker.el);
+  let replay = () => {};
+  mount(Drawer, { target: app, props: { model: drawer, store, onreplay: () => replay() } });
+  mount(FlowPicker, {
+    target: app,
+    props: {
+      model: picker,
+      onstory: openStory,
+      oninspect: (id: string) => store.select(id),
+    },
+  });
 
   let buildCache = { repOf: new Map<string, string>() };
   const rep = (id: string): string | null => buildCache.repOf.get(id) ?? null;
@@ -443,7 +473,9 @@ async function mountProject(
     ticker.classList.toggle("on", on);
     store.emit("runtime", undefined);
     if (on) {
-      stopStream = backend.stream(onLive, (open) => toolbar.setLive(open));
+      stopStream = backend.stream(onLive, (open) => {
+        bar.connected = open;
+      });
       backend
         .runtimeStats()
         .then(applyStats)
@@ -452,7 +484,7 @@ async function mountProject(
     } else {
       stopStream?.();
       stopStream = null;
-      toolbar.setLive(false);
+      bar.connected = false;
     }
   }
 
@@ -499,24 +531,11 @@ async function mountProject(
   function replayTrace(trace: TraceSummary): void {
     for (const t of replayTimers) clearTimeout(t);
     replayTimers = [];
-    let speed = 1;
-    const slider = h("input", {
-      type: "range",
-      min: "0.1",
-      max: "4",
-      step: "0.1",
-      value: "1",
-      "aria-label": m.main_replay_speed(),
-    });
-    const label = h("span", { class: "mono small" }, "1.0×");
-    const replayBtn = h("button", { class: "ghost small", onclick: () => run() }, m.main_replay());
-    slider.addEventListener("input", () => {
-      speed = Number(slider.value);
-      label.textContent = `${speed.toFixed(1)}×`;
-    });
-    drawer.showWaterfall(trace, h("span", { class: "replay-controls" }, replayBtn, slider, label));
+    // On a phone the list and the drawer share the bottom of the screen.
+    if (matchMedia("(max-width: 1023px)").matches) void traces.toggle(false);
+    drawer.showTrace(trace);
     revealAll(trace.spans.map((s) => s.node).filter((n): n is string => !!n));
-    const run = () => {
+    replay = () => {
       for (const t of replayTimers) clearTimeout(t);
       replayTimers = [];
       const events = scheduleReplay(trace.spans);
@@ -527,12 +546,12 @@ async function mountProject(
             const from = e.from ? rep(e.from) : null;
             if (to) scene.flash(to, e.span.error ? "#f94144" : "#ffe29a", 12, 900);
             if (from && to && from !== to)
-              scene.travel(from, to, "#ffe29a", Math.max(250, 600 / speed));
-          }, e.at / speed),
+              scene.travel(from, to, "#ffe29a", Math.max(250, 600 / drawer.speed));
+          }, e.at / drawer.speed),
         );
       }
     };
-    run();
+    replay();
   }
 
   store.on("view", rebuildView);
@@ -561,7 +580,7 @@ async function mountProject(
       target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT";
     if (ev.key === "Escape") {
       if (typing) target.blur();
-      else if (picker.isOpen) picker.close();
+      else if (picker.open) picker.open = false;
       else if (story.open) go({ view: "map", node: store.selected });
       else if (store.mode !== "explore") store.setMode("explore");
       else store.select(null);
@@ -570,10 +589,10 @@ async function mountProject(
     if (typing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (ev.key === "/") {
       ev.preventDefault();
-      toolbar.search.focus();
+      toolbar.focusSearch();
     } else if (ev.key === "e") {
       ev.preventDefault();
-      picker.open();
+      picker.open = true;
     } else if (ev.key === "s" && store.selected) {
       ev.preventDefault();
       openStory(store.selected);
@@ -597,7 +616,9 @@ async function mountProject(
     if (r.node && r.node !== store.selected) store.select(r.node);
   }
 
-  setInterval(() => toolbar.setFps(scene.fps()), 1000);
+  setInterval(() => {
+    bar.fps = scene.fps();
+  }, 1000);
   rebuildView();
   if (params.get("live") === "1") setRuntime(true);
   if (params.has("select")) store.select(params.get("select"));
