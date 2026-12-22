@@ -200,13 +200,22 @@ pub fn router_with<Q: GraphQueries + 'static>(state: Arc<AppState<Q>>, ui: UiCon
         .route("/api/config", get(move || async move { Json(ui) }))
         .route("/api/runtime/stream", get(stream::<Q>))
         .route("/api/projects/{project}/runtime/stream", get(stream::<Q>))
-        .route(
-            "/v1/traces",
-            post(traces_ingest::<Q>).layer(DefaultBodyLimit::max(OTLP_MAX_BODY_BYTES)),
-        )
+        .merge(otlp_routes::<Q>())
         .fallback(static_assets)
         .layer(cors())
         .with_state(state)
+}
+
+/// The OTLP port is reachable by every span sender, so it must never serve the API.
+pub fn otlp_router<Q: GraphQueries + 'static>(state: Arc<AppState<Q>>) -> Router {
+    otlp_routes::<Q>().layer(cors()).with_state(state)
+}
+
+fn otlp_routes<Q: GraphQueries + 'static>() -> Router<Arc<AppState<Q>>> {
+    Router::new().route(
+        "/v1/traces",
+        post(traces_ingest::<Q>).layer(DefaultBodyLimit::max(OTLP_MAX_BODY_BYTES)),
+    )
 }
 
 /// Compressed (wire) size; `otlp::MAX_DECODED_BYTES` bounds what a gzip body may inflate to.
@@ -2027,6 +2036,43 @@ mod tests {
             post_to(&app, "/v1/traces", &[], vec![0; OTLP_MAX_BODY_BYTES + 1]).await,
             StatusCode::PAYLOAD_TOO_LARGE
         );
+    }
+
+    #[tokio::test]
+    async fn otlp_router_ingests_traces_and_serves_nothing_else() {
+        let app_state = app_state();
+        let root = temp_root();
+        app_state.insert_ready(path_project("fake", &root), Fake::new(), root, None);
+        let otlp = otlp_router(Arc::clone(&app_state));
+
+        for (method, uri) in [
+            ("POST", "/api/purge"),
+            ("GET", "/api/projects"),
+            ("POST", "/api/projects"),
+            ("DELETE", "/api/projects/fake"),
+            ("POST", "/api/projects/fake/purge"),
+            ("POST", "/api/projects/fake/reindex"),
+            ("GET", "/api/source?file=src/lib.rs"),
+            ("GET", "/api/projects/fake/source?file=src/lib.rs"),
+            ("GET", "/api/runtime/traces"),
+            ("GET", "/"),
+        ] {
+            let req = Request::builder().method(method).uri(uri);
+            let res = otlp
+                .clone()
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+        }
+
+        let spans = export_for("svc", 1, vec![]);
+        assert_eq!(
+            post_to(&otlp, "/v1/traces?project=fake", &[], spans).await,
+            StatusCode::OK
+        );
+        let project = app_state.project_state(None).unwrap();
+        assert_eq!(project.runtime().traces(10).len(), 1);
     }
 
     #[tokio::test]

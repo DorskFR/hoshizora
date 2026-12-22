@@ -461,10 +461,11 @@ async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
         }
     };
 
-    let main_srv = axum::serve(main, app.clone()).with_graceful_shutdown(shutdown_signal());
+    let main_srv = axum::serve(main, app).with_graceful_shutdown(shutdown_signal());
     match otlp {
         Some(l) => {
-            let otlp_srv = axum::serve(l, app).with_graceful_shutdown(shutdown_signal());
+            let otlp_srv = axum::serve(l, server::otlp_router(Arc::clone(&state)))
+                .with_graceful_shutdown(shutdown_signal());
             tokio::try_join!(main_srv.into_future(), otlp_srv.into_future())?;
         }
         None => main_srv.await?,
