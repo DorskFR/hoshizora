@@ -1,5 +1,7 @@
 //! Graph access the server and CLI need, so handlers can be tested against a fake.
 
+use std::collections::BTreeMap;
+
 use hoshizora_core::{Index, InsightOptions};
 use hoshizora_model::api::{Impact, SearchHit, StatesReport, Story, Subgraph};
 use hoshizora_model::{Edge, EdgeKind, EffectKind, Graph, Insight, Node};
@@ -119,4 +121,62 @@ pub fn parse_edge_kinds(spec: &str) -> anyhow::Result<Vec<EdgeKind>> {
 pub fn parse_effect_kind(spec: &str) -> anyhow::Result<EffectKind> {
     serde_json::from_value(serde_json::Value::String(spec.trim().to_string()))
         .map_err(|_| anyhow::anyhow!("unknown effect kind: {spec}"))
+}
+
+pub const DEFAULT_DEPTH: u32 = 8;
+
+/// Same `Graph` shape with the fields the 3D view never reads stripped: docs, signatures,
+/// direct effects, edge attrs (except `candidates`) and structural `contains`/`imports`/`uses`
+/// edges, which the viewer rebuilds from `Node.parent`.
+pub fn slim_graph(graph: &Graph) -> Graph {
+    let nodes = graph
+        .nodes
+        .iter()
+        .map(|n| {
+            let mut n = n.clone();
+            if let Some(f) = n.function.as_mut() {
+                f.doc = None;
+                f.signature = String::new();
+                f.params = Vec::new();
+                f.attributes = Vec::new();
+                f.complexity.basis = Vec::new();
+            }
+            n
+        })
+        .collect();
+    let edges = graph
+        .edges
+        .iter()
+        .filter(|e| {
+            !matches!(
+                e.kind,
+                EdgeKind::Contains | EdgeKind::Imports | EdgeKind::Uses
+            )
+        })
+        .map(|e| {
+            let mut e = e.clone();
+            e.attrs.retain(|k, _| k == "candidates");
+            e
+        })
+        .collect();
+    Graph {
+        meta: graph.meta.clone(),
+        nodes,
+        edges,
+        states: hoshizora_model::States::default(),
+        unresolved: Vec::new(),
+    }
+}
+
+/// `effects by kind` summary used by `hoshizora index`.
+pub fn effects_by_kind(nodes: &[Node]) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for e in nodes.iter().flat_map(|n| &n.effects.direct) {
+        let key = serde_json::to_value(e.kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("{:?}", e.kind));
+        *out.entry(key).or_insert(0) += 1;
+    }
+    out
 }
