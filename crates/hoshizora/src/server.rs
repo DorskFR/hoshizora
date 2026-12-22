@@ -1,9 +1,7 @@
 //! HTTP API from `docs/api.md`, the OTLP/HTTP receiver and the embedded viewer.
 
-use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,11 +15,11 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use futures::Stream;
-use hoshizora_model::api::{Insights, NodeDetail, Project, Source, StatesReport};
+use hoshizora_model::api::Project;
 use hoshizora_model::clock::Clock;
-use hoshizora_model::{EdgeKind, Graph, Insight, LiveEvent, Node, NodeStats, RuntimeSpan};
+use hoshizora_model::{Insight, LiveEvent, NodeStats, RuntimeSpan};
 use hoshizora_runtime::route::{ProjectCandidate, project_for_span};
-use hoshizora_runtime::{NodeLookup, Runtime, RuntimeConfig, StatsSnapshot, Trace, otlp};
+use hoshizora_runtime::{Runtime, RuntimeConfig, StatsSnapshot, Trace, otlp};
 use serde::Deserialize;
 use tokio::sync::broadcast;
 use tokio_stream::StreamExt;
@@ -30,10 +28,10 @@ use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
 use crate::assets;
-use crate::error::{AppError, bad_request, not_found};
+use crate::error::{AppError, not_found};
+use crate::graph::{GraphQueries, slim_graph};
 use crate::http::{Proj, path_param};
 use crate::projects::{AppState, stats_path};
-use crate::queries::{GraphQueries, parse_edge_kinds, parse_effect_kind};
 use hoshizora_core::InsightOptions;
 
 /// One ready project: its graph, runtime and live event stream.
@@ -44,8 +42,8 @@ pub struct ProjectState<Q: GraphQueries> {
     pub root: PathBuf,
     /// `/api/graph` bodies, serialised once: the graph is immutable until a reindex replaces
     /// the whole `ProjectState`.
-    graph_json: Bytes,
-    slim_graph_json: Bytes,
+    pub graph_json: Bytes,
+    pub slim_graph_json: Bytes,
     stats_restored: AtomicBool,
     /// Held while the stats file is written; false once the project is removed.
     persisting: Mutex<bool>,
@@ -78,11 +76,11 @@ impl<Q: GraphQueries + 'static> ProjectState<Q> {
         })
     }
 
-    fn now(&self) -> u64 {
+    pub fn now(&self) -> u64 {
         self.clock.now_unix_nanos()
     }
 
-    fn runtime(&self) -> std::sync::MutexGuard<'_, Runtime<Arc<Q>>> {
+    pub fn runtime(&self) -> std::sync::MutexGuard<'_, Runtime<Arc<Q>>> {
         self.runtime.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -189,18 +187,7 @@ const OTLP_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 fn project_routes<Q: GraphQueries + 'static>(prefix: &str) -> Router<Arc<AppState<Q>>> {
     let p = |s: &str| format!("{prefix}{s}");
     Router::new()
-        .route(&p("/graph"), get(graph::<Q>))
-        .route(&p("/nodes/{*id}"), get(node_detail::<Q>))
-        .route(&p("/source"), get(source::<Q>))
-        .route(&p("/search"), get(search::<Q>))
-        .route(&p("/entrypoints"), get(entrypoints::<Q>))
-        .route(&p("/flow"), get(flow::<Q>))
-        .route(&p("/impact"), get(impact::<Q>))
-        .route(&p("/story"), get(story::<Q>))
-        .route(&p("/dead"), get(dead::<Q>))
-        .route(&p("/effects"), get(effects::<Q>))
-        .route(&p("/insights"), get(insights::<Q>))
-        .route(&p("/states"), get(states::<Q>))
+        .merge(crate::graph::router::routes::<Q>(prefix))
         .route(&p("/runtime/stats"), get(runtime_stats::<Q>))
         .route(&p("/runtime/traces"), get(runtime_traces::<Q>))
         .route(&p("/runtime/traces/{trace_id}"), get(runtime_trace::<Q>))
@@ -273,331 +260,12 @@ pub fn spawn_stats_ticker<Q: GraphQueries + 'static>(state: Arc<AppState<Q>>) {
     });
 }
 
-#[derive(Deserialize)]
-struct GraphParams {
-    detail: Option<String>,
-}
-
-async fn graph<Q: GraphQueries>(Proj(state): Proj<Q>, Query(p): Query<GraphParams>) -> Response {
-    let body = match p.detail.as_deref() {
-        Some("slim") => state.slim_graph_json.clone(),
-        _ => state.graph_json.clone(),
-    };
-    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
-}
-
-/// Same `Graph` shape with the fields the 3D view never reads stripped: docs, signatures,
-/// direct effects, edge attrs (except `candidates`) and structural `contains`/`imports`/`uses`
-/// edges, which the viewer rebuilds from `Node.parent`.
-pub fn slim_graph(graph: &Graph) -> Graph {
-    let nodes = graph
-        .nodes
-        .iter()
-        .map(|n| {
-            let mut n = n.clone();
-            if let Some(f) = n.function.as_mut() {
-                f.doc = None;
-                f.signature = String::new();
-                f.params = Vec::new();
-                f.attributes = Vec::new();
-                f.complexity.basis = Vec::new();
-            }
-            n
-        })
-        .collect();
-    let edges = graph
-        .edges
-        .iter()
-        .filter(|e| {
-            !matches!(
-                e.kind,
-                EdgeKind::Contains | EdgeKind::Imports | EdgeKind::Uses
-            )
-        })
-        .map(|e| {
-            let mut e = e.clone();
-            e.attrs.retain(|k, _| k == "candidates");
-            e
-        })
-        .collect();
-    Graph {
-        meta: graph.meta.clone(),
-        nodes,
-        edges,
-        states: hoshizora_model::States::default(),
-        unresolved: Vec::new(),
-    }
-}
-
-async fn node_detail<Q: GraphQueries>(
-    Proj(state): Proj<Q>,
-    params: RawPathParams,
-) -> Result<Json<NodeDetail>, AppError> {
-    let id = decode_id(&path_param(&params, "id")?);
-    let node = state
-        .queries
-        .node(&id)
-        .ok_or_else(|| not_found("node"))?
-        .clone();
-    let source = match (&node.file, node.span) {
-        (Some(file), Some(span)) => {
-            let (root, file) = (state.root.clone(), file.clone());
-            tokio::task::spawn_blocking(move || {
-                read_source(&root, &file, span.start_line, span.end_line).ok()
-            })
-            .await
-            .ok()
-            .flatten()
-        }
-        _ => None,
-    };
-    let stats = state.runtime().node_stats(&id, state.now());
-    Ok(Json(NodeDetail {
-        incoming: state.queries.incoming(&id),
-        outgoing: state.queries.outgoing(&id),
-        node,
-        source,
-        stats,
-    }))
-}
-
-fn decode_id(raw: &str) -> String {
-    if raw.contains('%') {
-        percent_encoding::percent_decode_str(raw)
-            .decode_utf8_lossy()
-            .into_owned()
-    } else {
-        raw.to_string()
-    }
-}
-
-#[derive(Deserialize)]
-struct SourceParams {
-    file: String,
-    start: Option<u32>,
-    end: Option<u32>,
-}
-
-async fn source<Q: GraphQueries>(
-    Proj(state): Proj<Q>,
-    Query(p): Query<SourceParams>,
-) -> Result<Json<Source>, AppError> {
-    let start = p.start.unwrap_or(1).max(1);
-    let end = p.end.unwrap_or(u32::MAX).max(start);
-    if !state.root.exists() {
-        return Err(AppError::gone(SOURCE_UNAVAILABLE));
-    }
-    let root = state.root.clone();
-    tokio::task::spawn_blocking(move || read_source(&root, &p.file, start, end))
-        .await
-        .map_err(|_| AppError::internal("source read failed"))?
-        .map(Json)
-}
-
-pub const SOURCE_UNAVAILABLE: &str =
-    "source not available: the project's checkout is missing (purged clone); reindex to restore it";
-
-/// Larger files are refused rather than read: the whole file is buffered to slice lines.
-pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Reads lines `start..=end` (1-based) of `file`, which must stay inside `root` and outside `.git`.
-/// Blocking: call from `spawn_blocking`.
-pub fn read_source(root: &Path, file: &str, start: u32, end: u32) -> Result<Source, AppError> {
-    let rel = Path::new(file);
-    if rel.is_absolute()
-        || rel
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
-    {
-        return Err(bad_request(
-            "file must be a relative path inside the indexed root",
-        ));
-    }
-    let root_canon = root.canonicalize().map_err(|_| not_found("root"))?;
-    let full = root_canon
-        .join(rel)
-        .canonicalize()
-        .map_err(|_| not_found("file"))?;
-    if !full.starts_with(&root_canon) {
-        return Err(bad_request("file escapes the indexed root"));
-    }
-    if full
-        .strip_prefix(&root_canon)
-        .ok()
-        .and_then(|r| r.components().next())
-        .is_some_and(|c| c.as_os_str() == ".git")
-    {
-        return Err(bad_request("file must not be inside .git"));
-    }
-    let too_large = || {
-        AppError::payload_too_large(format!(
-            "file exceeds the {MAX_SOURCE_BYTES}-byte source limit"
-        ))
-    };
-    let handle = std::fs::File::open(&full).map_err(|_| not_found("file"))?;
-    let meta = handle.metadata().map_err(|_| not_found("file"))?;
-    if !meta.is_file() {
-        return Err(not_found("file"));
-    }
-    if meta.len() > MAX_SOURCE_BYTES {
-        return Err(too_large());
-    }
-    let mut text = String::new();
-    handle
-        .take(MAX_SOURCE_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|_| not_found("file"))?;
-    if text.len() as u64 > MAX_SOURCE_BYTES {
-        return Err(too_large());
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    let total = u32::try_from(lines.len()).unwrap_or(u32::MAX);
-    let end = end.min(total);
-    let selected = if start > end {
-        String::new()
-    } else {
-        lines[(start - 1) as usize..end as usize].join("\n")
-    };
-    Ok(Source {
-        file: file.to_string(),
-        start_line: start,
-        end_line: end,
-        text: selected,
-    })
-}
-
-#[derive(Deserialize)]
-struct SearchParams {
-    q: String,
-    limit: Option<usize>,
-}
-
-async fn search<Q: GraphQueries>(Proj(state): Proj<Q>, Query(p): Query<SearchParams>) -> Response {
-    Json(state.queries.search(&p.q, p.limit.unwrap_or(20))).into_response()
-}
-
-async fn entrypoints<Q: GraphQueries>(Proj(state): Proj<Q>) -> Json<Vec<Node>> {
-    Json(state.queries.entrypoints())
-}
-
-#[derive(Deserialize)]
-struct FlowParams {
-    from: String,
-    depth: Option<u32>,
-    kinds: Option<String>,
-}
-
-pub const DEFAULT_DEPTH: u32 = 8;
-
-async fn flow<Q: GraphQueries>(
-    Proj(state): Proj<Q>,
-    Query(p): Query<FlowParams>,
-) -> Result<Response, AppError> {
-    let kinds = parse_edge_kinds(p.kinds.as_deref().unwrap_or_default())
-        .map_err(|e| bad_request(e.to_string()))?;
-    state
-        .queries
-        .flow(&p.from, p.depth.unwrap_or(DEFAULT_DEPTH), &kinds)
-        .map(|s| Json(s).into_response())
-        .ok_or_else(|| not_found("node"))
-}
-
-#[derive(Deserialize)]
-struct ImpactParams {
-    of: String,
-    depth: Option<u32>,
-}
-
-async fn impact<Q: GraphQueries>(
-    Proj(state): Proj<Q>,
-    Query(p): Query<ImpactParams>,
-) -> Result<Response, AppError> {
-    state
-        .queries
-        .impact(&p.of, p.depth.unwrap_or(DEFAULT_DEPTH))
-        .map(|s| Json(s).into_response())
-        .ok_or_else(|| not_found("node"))
-}
-
-#[derive(Deserialize)]
-struct StoryParams {
-    from: String,
-    depth: Option<u32>,
-}
-
-async fn story<Q: GraphQueries>(
-    Proj(state): Proj<Q>,
-    Query(p): Query<StoryParams>,
-) -> Result<Response, AppError> {
-    state
-        .queries
-        .story(&p.from, p.depth.unwrap_or(DEFAULT_DEPTH))
-        .map(|s| Json(s).into_response())
-        .ok_or_else(|| not_found("node"))
-}
-
-async fn dead<Q: GraphQueries>(Proj(state): Proj<Q>) -> Json<Vec<Node>> {
-    Json(state.queries.dead())
-}
-
-#[derive(Deserialize)]
-struct EffectsParams {
-    kind: String,
-    target: Option<String>,
-}
-
-async fn effects<Q: GraphQueries>(
-    Proj(state): Proj<Q>,
-    Query(p): Query<EffectsParams>,
-) -> Result<Json<Vec<Node>>, AppError> {
-    let kind = parse_effect_kind(&p.kind).map_err(|e| bad_request(e.to_string()))?;
-    Ok(Json(state.queries.with_effect(kind, p.target.as_deref())))
-}
-
-#[derive(Deserialize)]
-struct InsightsParams {
-    #[serde(default)]
-    include_tests: bool,
-    #[serde(default)]
-    unhandled_values: bool,
-    #[serde(default)]
-    inefficient: bool,
-}
-
-async fn insights<Q: GraphQueries>(
-    Proj(state): Proj<Q>,
-    Query(p): Query<InsightsParams>,
-) -> Json<Insights> {
-    Json(Insights {
-        insights: all_insights(
-            &state,
-            InsightOptions {
-                include_tests: p.include_tests,
-                unhandled_values: p.unhandled_values,
-            },
-            p.inefficient,
-        ),
-    })
-}
-
-#[derive(Deserialize)]
-struct StatesParams {
-    domain: Option<String>,
-}
-
-async fn states<Q: GraphQueries>(
-    Proj(state): Proj<Q>,
-    Query(p): Query<StatesParams>,
-) -> Json<StatesReport> {
-    Json(state.queries.states(p.domain.as_deref()))
-}
-
 pub fn all_insights<Q: GraphQueries>(
     state: &ProjectState<Q>,
     opts: InsightOptions,
     inefficient: bool,
 ) -> Vec<Insight> {
-    let statics = crate::queries::shown(state.queries.static_insights(opts), inefficient);
+    let statics = crate::graph::shown(state.queries.static_insights(opts), inefficient);
     state.runtime().insights(state.now(), &statics)
 }
 
@@ -754,19 +422,6 @@ async fn stream<Q: GraphQueries>(
 
 async fn static_assets(uri: Uri) -> Response {
     assets::serve(uri.path())
-}
-
-/// `effects by kind` summary used by `hoshizora index`.
-pub fn effects_by_kind(nodes: &[Node]) -> BTreeMap<String, usize> {
-    let mut out = BTreeMap::new();
-    for e in nodes.iter().flat_map(|n| &n.effects.direct) {
-        let key = serde_json::to_value(e.kind)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| format!("{:?}", e.kind));
-        *out.entry(key).or_insert(0) += 1;
-    }
-    out
 }
 
 #[cfg(test)]

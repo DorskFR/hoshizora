@@ -2,9 +2,9 @@ mod assets;
 mod disk;
 mod error;
 mod git;
+mod graph;
 mod http;
 mod projects;
-mod queries;
 mod server;
 
 use std::io::IsTerminal;
@@ -23,9 +23,8 @@ use tracing_subscriber::EnvFilter;
 
 use crate::disk::DiskLimits;
 use crate::git::GitOptions;
+use crate::graph::{DEFAULT_DEPTH, GraphIndex, GraphQueries, parse_edge_kinds, parse_effect_kind};
 use crate::projects::{AppState, Indexer};
-use crate::queries::{GraphIndex, GraphQueries, parse_edge_kinds, parse_effect_kind};
-use crate::server::DEFAULT_DEPTH;
 
 const DEFAULT_GRAPH: &str = ".hoshizora/graph.json";
 const DEFAULT_DATA_DIR: &str = ".hoshizora";
@@ -358,7 +357,7 @@ fn cmd_index(
     println!("  nodes      {} ({functions} functions)", graph.nodes.len());
     println!("  edges      {}", graph.edges.len());
     println!("  dead       {dead}");
-    let effects = server::effects_by_kind(&graph.nodes);
+    let effects = graph::effects_by_kind(&graph.nodes);
     if effects.is_empty() {
         println!("  effects    none");
     } else {
@@ -828,7 +827,7 @@ fn cmd_query(graph_path: &Path, query: QueryCommand) -> anyhow::Result<()> {
             unhandled_values,
             inefficient,
         } => serde_json::to_value(hoshizora_model::api::Insights {
-            insights: queries::shown(
+            insights: graph::shown(
                 index.static_insights(hoshizora_core::InsightOptions {
                     include_tests,
                     unhandled_values,

@@ -8,8 +8,8 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Json, Response};
 
 use crate::error::{AppError, ErrorKind};
+use crate::graph::GraphQueries;
 use crate::projects::AppState;
-use crate::queries::GraphQueries;
 use crate::server::ProjectState;
 
 /// The project a request addresses: `{project}` in the path, else the first registered one.

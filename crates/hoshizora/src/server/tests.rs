@@ -2,12 +2,15 @@ use std::collections::BTreeMap;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use hoshizora_core::InsightOptions;
 use hoshizora_model::api::{
-    AddProject, DomainReport, Impact, ProjectStatus, SearchHit, Story, Subgraph,
+    AddProject, DomainReport, Impact, ProjectStatus, SearchHit, StatesReport, Story, Subgraph,
 };
 use hoshizora_model::{
-    Confidence, Edge, EffectKind, Effects, Language, NodeKind, Span, StateDomain,
+    Confidence, Edge, EdgeKind, EffectKind, Effects, Graph, Language, Node, NodeKind, Span,
+    StateDomain,
 };
+use hoshizora_runtime::NodeLookup;
 use http_body_util::BodyExt;
 use opentelemetry_proto::tonic::collector::trace::v1::{
     ExportTraceServiceRequest, ExportTraceServiceResponse,
@@ -20,6 +23,7 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::error::ErrorKind;
+use crate::graph::{MAX_SOURCE_BYTES, SOURCE_UNAVAILABLE};
 
 const FN_ID: &str = "fn:src/lib.rs#Store::create";
 
@@ -1543,7 +1547,7 @@ async fn clones_indexes_reindexes_and_deletes_a_local_bare_repo() {
     );
 
     let indexer = crate::projects::in_process(|root| crate::build_graph(root, None, None));
-    let app_state: Arc<AppState<crate::queries::GraphIndex>> = AppState::new(
+    let app_state: Arc<AppState<crate::graph::GraphIndex>> = AppState::new(
         dir.join("data"),
         indexer,
         RuntimeConfig::default(),
@@ -1738,7 +1742,7 @@ async fn purges_clones_keeps_graphs_and_reindex_restores_them() {
 
     let indexer = crate::projects::in_process(|root| crate::build_graph(root, None, None));
     let make_state = || {
-        AppState::<crate::queries::GraphIndex>::new(
+        AppState::<crate::graph::GraphIndex>::new(
             dir.join("data"),
             Arc::clone(&indexer),
             RuntimeConfig::default(),
@@ -1761,7 +1765,7 @@ async fn purges_clones_keeps_graphs_and_reindex_restores_them() {
         .unwrap()
         .id;
     let path_id = app_state.add_path(&local, None).unwrap().id;
-    let wait = |s: &Arc<AppState<crate::queries::GraphIndex>>| {
+    let wait = |s: &Arc<AppState<crate::graph::GraphIndex>>| {
         let s = Arc::clone(s);
         async move {
             tokio::time::timeout(Duration::from_secs(120), s.wait_until(settled))

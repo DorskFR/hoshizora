@@ -11,8 +11,8 @@ use hoshizora_model::api::{AddProject, Project, PurgeReport, Purged, Storage, Up
 
 use super::AppState;
 use crate::error::{AppError, not_found};
+use crate::graph::GraphQueries;
 use crate::http::path_param;
-use crate::queries::GraphQueries;
 
 pub fn routes<Q: GraphQueries + 'static>() -> Router<Arc<AppState<Q>>> {
     Router::new()

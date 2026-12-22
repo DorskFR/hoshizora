@@ -28,7 +28,7 @@ use super::resource;
 use crate::disk::{LimitExceeded, dir_size, disk_space};
 use crate::error::AppError;
 use crate::git::{self, GitOptions};
-use crate::queries::GraphQueries;
+use crate::graph::GraphQueries;
 use crate::server::ProjectState;
 
 /// Builds the graph of a source root, writes it to the output path and returns it.

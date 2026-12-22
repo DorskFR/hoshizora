@@ -117,7 +117,7 @@ async fn configured_projects_are_registered_once_and_indexed() {
 
     let indexer = in_process(|root| crate::build_graph(root, None, None));
     let make_state = || {
-        AppState::<crate::queries::GraphIndex>::new(
+        AppState::<crate::graph::GraphIndex>::new(
             dir.join("data"),
             Arc::clone(&indexer),
             RuntimeConfig::default(),
@@ -248,7 +248,7 @@ impl Remote for FakeRemote {
     }
 }
 
-fn fake_state(remote: Arc<FakeRemote>) -> Arc<AppState<crate::queries::GraphIndex>> {
+fn fake_state(remote: Arc<FakeRemote>) -> Arc<AppState<crate::graph::GraphIndex>> {
     let dir = std::env::temp_dir().join(format!(
         "hoshizora-remote-{}-{}",
         std::process::id(),
@@ -311,7 +311,7 @@ async fn a_slow_clone_does_not_hold_up_indexing() {
 
 /// A ready git project at `commit`, inserted without cloning anything.
 fn ready_git(
-    state: &Arc<AppState<crate::queries::GraphIndex>>,
+    state: &Arc<AppState<crate::graph::GraphIndex>>,
     url: &str,
     r#ref: Option<&str>,
     commit: &str,
@@ -340,7 +340,7 @@ fn ready_git(
     let root = state.repo_dir(&id);
     state.insert_ready(
         project,
-        crate::queries::GraphIndex::new(Graph::default()),
+        crate::graph::GraphIndex::new(Graph::default()),
         root,
         None,
     )
@@ -589,7 +589,7 @@ async fn seen_version_moves_an_unpinned_project_to_its_tag() {
 
 /// Another task renames the project and saves, at once if the save slot is free, else later.
 fn rename_and_save(
-    state: &AppState<crate::queries::GraphIndex>,
+    state: &AppState<crate::graph::GraphIndex>,
     id: &str,
     name: &str,
 ) -> Result<(), &'static str> {
@@ -601,7 +601,7 @@ fn rename_and_save(
     Ok(())
 }
 
-fn saved_projects(state: &AppState<crate::queries::GraphIndex>) -> Vec<Project> {
+fn saved_projects(state: &AppState<crate::graph::GraphIndex>) -> Vec<Project> {
     serde_json::from_slice(&std::fs::read(state.registry_path()).unwrap()).unwrap()
 }
 
