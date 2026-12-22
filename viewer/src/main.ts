@@ -1,10 +1,14 @@
-import "./styles.css";
+import "./app.css";
+import { mount } from "svelte";
 import { type Backend, createProjects, type ProjectsApi } from "./api";
 import { startFeedback } from "./chrome";
 import { FLOW, IMPACT } from "./graph/colors";
 import { buildView, containersToExpand } from "./graph/lod";
 import { GraphIndex } from "./graph/query";
 import { Scene } from "./graph/scene";
+import { InsightsModel, TracesModel } from "./panels/lists.svelte";
+import { NodeModel } from "./panels/node.svelte";
+import SidePanels from "./panels/SidePanels.svelte";
 import { m } from "./paraglide/messages.js";
 import { formatRoute, parseRoute, type Route } from "./router";
 import { SpanTracker, scheduleReplay } from "./runtime/tracker";
@@ -25,8 +29,6 @@ import { Drawer } from "./ui/drawer";
 import { EntrypointPicker } from "./ui/entrypoints";
 import { ProjectHome } from "./ui/home";
 import { Legend } from "./ui/legend";
-import { InsightsPanel, TracesPanel } from "./ui/lists";
-import { NodePanel } from "./ui/panel";
 import { panelResizer } from "./ui/resize";
 import { StoryView } from "./ui/story";
 import { Toolbar } from "./ui/toolbar";
@@ -206,18 +208,28 @@ async function mountProject(
   const openStory = (id: string) => go({ view: "story", node: id });
   const drawer = new Drawer(store);
   const picker = new EntrypointPicker(store.index, openStory, (id) => store.select(id));
-  const panel = new NodePanel(store, {
-    story: openStory,
-    impact: (id) => startImpact(id),
-    browseFlows: () => picker.open(),
-  });
   const story = new StoryView(store.index, {
     select: (id) => store.select(id),
     close: () => go({ view: "map", node: store.selected }),
     showOnMap: (s) => showStoryOnMap(s),
   });
-  const insights = new InsightsPanel(store, (i) => pickInsight(i));
-  const traces = new TracesPanel(store, (t) => replayTrace(t));
+  const insights = new InsightsModel(store);
+  const traces = new TracesModel(store);
+  const right = h("div", { class: "right" }, panelResizer(app));
+  mount(SidePanels, {
+    target: right,
+    props: {
+      store,
+      node: new NodeModel(store),
+      insights,
+      traces,
+      onstory: openStory,
+      onimpact: (id: string) => startImpact(id),
+      onflows: () => picker.open(),
+      oninsight: (i: Insight) => pickInsight(i),
+      ontrace: (t: TraceSummary) => replayTrace(t),
+    },
+  });
   const legend = new Legend(store, (mode) => scene.setColorBy(mode));
   const toolbar = new Toolbar(store, {
     runtime: (on) => setRuntime(on),
@@ -232,14 +244,7 @@ async function mountProject(
         }
       : null,
   });
-  app.append(
-    toolbar.el,
-    story.el,
-    h("div", { class: "right" }, panelResizer(app), panel.el, insights.el, traces.el),
-    legend.el,
-    drawer.el,
-    picker.el,
-  );
+  app.append(toolbar.el, story.el, right, legend.el, drawer.el, picker.el);
 
   let buildCache = { repOf: new Map<string, string>() };
   const rep = (id: string): string | null => buildCache.repOf.get(id) ?? null;

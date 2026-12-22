@@ -1,7 +1,7 @@
 {
   "name": "hoshizora-viewer",
   "private": true,
-  "version": "0.14.2",
+  "version": "0.14.3",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -16,7 +16,7 @@
     "paraglide": "paraglide-js compile --project ./project.inlang --outdir ./src/paraglide --strategy baseLocale"
   },
   "dependencies": {
-    "@dorsk/hmm": "^0.13.0",
+    "@dorsk/hmm": "^0.14.0",
     "@dorsk/tsumikit": "^0.122.0",
     "3d-force-graph": "^1.80.1",
     "shiki": "^4.5.0",

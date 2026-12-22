@@ -120,6 +120,8 @@
   "lists_read_then_write": "reads {table} at L{readLine}, {write} it at L{writeLine} with no transaction or lock",
   "lists_traces_title": "Recent traces",
   "lists_close_traces": "Close traces",
+  "lists_refresh_traces": "Refresh traces",
+  "lists_trace_failed": "Error",
   "lists_no_traces": "No traces yet. Point an OTLP exporter at the server.",
   "lists_trace_meta": "{service} · {duration} · {count} spans",
   "lists_trace_meta_errors": "{service} · {duration} · {count} spans · {errors} errors",
