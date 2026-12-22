@@ -6,7 +6,7 @@ use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -17,6 +17,7 @@ use hoshizora_model::api::{
 };
 use hoshizora_model::clock::Clock;
 use hoshizora_runtime::RuntimeConfig;
+use hoshizora_runtime::atomic::write_atomic;
 use tokio::sync::watch;
 
 use crate::git::{self, GitOptions};
@@ -86,6 +87,8 @@ pub struct AppState<Q: GraphQueries> {
     indexer: Indexer,
     remote: Arc<dyn Remote>,
     projects: RwLock<Vec<ProjectEntry<Q>>>,
+    /// Held from the snapshot to the rename, so the last save always holds the newest state.
+    save_slot: Mutex<()>,
     /// Clone + index jobs run one at a time: indexing a large repository is memory heavy.
     index_slot: tokio::sync::Mutex<()>,
     refresh_slot: tokio::sync::Mutex<()>,
@@ -145,6 +148,7 @@ impl<Q: GraphQueries> AppState<Q> {
             indexer,
             remote,
             projects: RwLock::new(Vec::new()),
+            save_slot: Mutex::new(()),
             index_slot: tokio::sync::Mutex::new(()),
             refresh_slot: tokio::sync::Mutex::new(()),
             clock,
@@ -234,13 +238,23 @@ impl<Q: GraphQueries> AppState<Q> {
     }
 
     fn save(&self) -> anyhow::Result<()> {
-        let projects = self.list();
-        std::fs::create_dir_all(&self.data_dir)?;
-        let path = self.registry_path();
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&projects)?)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
+        self.save_with(
+            || self.list(),
+            |projects| {
+                std::fs::create_dir_all(&self.data_dir)?;
+                write_atomic(&self.registry_path(), &serde_json::to_vec_pretty(projects)?)?;
+                Ok(())
+            },
+        )
+    }
+
+    fn save_with(
+        &self,
+        snapshot: impl FnOnce() -> Vec<Project>,
+        write: impl FnOnce(&[Project]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let _slot = self.save_slot.lock().unwrap_or_else(|e| e.into_inner());
+        write(&snapshot())
     }
 
     fn persist(&self) {
@@ -250,15 +264,27 @@ impl<Q: GraphQueries> AppState<Q> {
     }
 
     /// Reads `projects.json`; projects with a graph on disk are loaded, the rest are rebuilt in
-    /// the background. Returns the number of restored projects.
+    /// the background. An unparsable file is moved aside and nothing is restored. Returns the
+    /// number of restored projects.
     pub fn restore(self: &Arc<Self>) -> anyhow::Result<usize> {
         let path = self.registry_path();
         if !path.exists() {
             return Ok(0);
         }
-        let text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
-        let projects: Vec<Project> =
-            serde_json::from_str(&text).with_context(|| path.display().to_string())?;
+        let bytes = std::fs::read(&path).with_context(|| path.display().to_string())?;
+        let projects: Vec<Project> = match serde_json::from_slice(&bytes) {
+            Ok(projects) => projects,
+            Err(e) => {
+                let aside = move_aside(&path, self.clock.now_unix_secs())
+                    .with_context(|| format!("moving corrupt {} aside", path.display()))?;
+                tracing::error!(
+                    error = %e,
+                    moved_to = %aside.display(),
+                    "projects.json is corrupt, starting with an empty registry"
+                );
+                return Ok(0);
+            }
+        };
         let count = projects.len();
         for mut project in projects {
             let graph_path = self.graph_path(&project.id);
@@ -891,6 +917,31 @@ impl<Q: GraphQueries> AppState<Q> {
         drop(projects);
         self.persist();
         Ok(())
+    }
+}
+
+/// Renames `path` to a free `<path>.corrupt-<unix_secs>[-n]` and returns the new path.
+fn move_aside(path: &Path, unix_secs: u64) -> std::io::Result<PathBuf> {
+    let mut n = 1;
+    loop {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".corrupt-{unix_secs}"));
+        if n > 1 {
+            name.push(format!("-{n}"));
+        }
+        let aside = PathBuf::from(name);
+        // `rename` overwrites silently, so the name is claimed with an empty file first.
+        match std::fs::File::create_new(&aside) {
+            Ok(_) => {
+                if let Err(e) = std::fs::rename(path, &aside) {
+                    let _ = std::fs::remove_file(&aside);
+                    return Err(e);
+                }
+                return Ok(aside);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -1701,6 +1752,88 @@ mod tests {
                 .unwrap();
         assert_eq!(saved[0].seen_version.as_deref(), Some("1.2.0"));
         assert_eq!(saved[0].tracked_ref.as_deref(), Some("v1.2.0"));
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    /// Another task renames the project and saves, at once if the save slot is free, else later.
+    fn rename_and_save(
+        state: &AppState<crate::queries::GraphIndex>,
+        id: &str,
+        name: &str,
+    ) -> Result<(), &'static str> {
+        for entry in state.write().iter_mut().filter(|e| e.project.id == id) {
+            entry.project.name = name.into();
+        }
+        drop(state.save_slot.try_lock().map_err(|_| "slot is held")?);
+        state.save().unwrap();
+        Ok(())
+    }
+
+    fn saved_projects(state: &AppState<crate::queries::GraphIndex>) -> Vec<Project> {
+        serde_json::from_slice(&std::fs::read(state.registry_path()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_save_never_overwrites_a_newer_one() {
+        let state = fake_state(FakeRemote::new(&[]));
+        let id = ready_git(&state, "file:///nowhere/s/ave", None, "abc").id;
+
+        for overlap_in_write in [false, true] {
+            let name = format!("newer-{overlap_in_write}");
+            let mut other = Ok(());
+            let mut other_in_write = Ok(());
+            state
+                .save_with(
+                    || {
+                        let snapshot = state.list();
+                        if !overlap_in_write {
+                            other = rename_and_save(&state, &id, &name);
+                        }
+                        snapshot
+                    },
+                    |projects| {
+                        if overlap_in_write {
+                            other_in_write = rename_and_save(&state, &id, &name);
+                        }
+                        write_atomic(&state.registry_path(), &serde_json::to_vec(projects)?)?;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            if other.is_err() || other_in_write.is_err() {
+                state.save().unwrap();
+            }
+            assert_eq!(saved_projects(&state)[0].name, name);
+        }
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[test]
+    fn corrupt_registry_is_moved_aside_and_the_server_starts_empty() {
+        let state = fake_state(FakeRemote::new(&[]));
+        std::fs::create_dir_all(&state.data_dir).unwrap();
+        let path = state.registry_path();
+        let contents: [&[u8]; 3] = [b"[{\"id\":", b"", b"\xff\xfe"];
+        for bytes in contents {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(state.restore().unwrap(), 0);
+            assert!(state.list().is_empty());
+            assert!(!path.exists());
+        }
+        let aside = |suffix: &str| {
+            std::fs::read(
+                state
+                    .data_dir
+                    .join(format!("projects.json.corrupt-1800000000{suffix}")),
+            )
+            .unwrap()
+        };
+        assert_eq!(aside(""), contents[0], "the first one is kept");
+        assert_eq!(aside("-2"), contents[1]);
+        assert_eq!(aside("-3"), contents[2]);
+
+        ready_git(&state, "file:///nowhere/c/orrupt", None, "abc");
+        assert_eq!(saved_projects(&state).len(), 1);
         let _ = std::fs::remove_dir_all(&state.data_dir);
     }
 

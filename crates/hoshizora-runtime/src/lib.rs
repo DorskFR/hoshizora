@@ -1,5 +1,6 @@
 //! OTLP ingestion, span → node joining, per-node statistics and runtime insights.
 
+pub mod atomic;
 pub mod config;
 pub mod insights;
 pub mod join;
