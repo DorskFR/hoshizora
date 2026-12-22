@@ -48,9 +48,11 @@ or `--projects-file <json>` (`HOSHIZORA_PROJECTS_FILE`; an array of `AddProject`
 clone and index in the background like a `POST`. Refs containing `/` need the file form.
 
 Spans go to the project whose `services` contains the resource's `service.name`; otherwise to
-the project named by the `x-hoshizora-project` header or `?project=` on `/v1/traces`; otherwise
+the project whose id or name is in the `x-hoshizora-project` header or `?project=` on
+`/v1/traces` (`404` when there is none, after the other spans were stored); otherwise
 to the project their `code.filepath` resolves in; otherwise to the only project. With several
-projects, spans none of them claims are dropped. Each project
+projects, spans none of them claims are dropped. Spans of a project that is not `ready` are
+dropped and counted in `partial_success` of the `200` answer. Each project
 has its own runtime stats, traces, insights and `runtime/stream`.
 
 ## Graph

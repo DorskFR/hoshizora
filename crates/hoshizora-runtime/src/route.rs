@@ -2,16 +2,18 @@
 
 use hoshizora_model::RuntimeSpan;
 
-/// One candidate project: its id, the `service.name`s it owns and whether it can place the span.
+/// One registered project, ready or not: its id and name, the `service.name`s it owns and
+/// whether it can place the span.
 pub trait ProjectCandidate {
     fn id(&self) -> &str;
+    fn name(&self) -> &str;
     fn services(&self) -> &[String];
     fn locates(&self, span: &RuntimeSpan) -> bool;
 }
 
 /// Index of the project `span` goes to: the one owning its `service.name`, else `hint`
-/// (from the `x-hoshizora-project` header or `?project=`), else the one its code location
-/// resolves in, else the only project. `Ok(None)` when several projects exist and none
+/// (a project id, else a name, from the `x-hoshizora-project` header or `?project=`), else the
+/// one its code location resolves in, else the only project. `Ok(None)` when several projects exist and none
 /// claims the span.
 pub fn project_for_span<P: ProjectCandidate>(
     span: &RuntimeSpan,
@@ -31,6 +33,7 @@ pub fn project_for_span<P: ProjectCandidate>(
         return projects
             .iter()
             .position(|p| p.id() == hint)
+            .or_else(|| projects.iter().position(|p| p.name() == hint))
             .map(Some)
             .ok_or_else(|| RouteError::UnknownProject(hint.to_string()));
     }
@@ -68,6 +71,13 @@ mod tests {
     impl ProjectCandidate for P {
         fn id(&self) -> &str {
             self.0
+        }
+        fn name(&self) -> &str {
+            match self.0 {
+                "a" => "b",
+                "c" => "Sea",
+                id => id,
+            }
         }
         fn services(&self) -> &[String] {
             &self.1
@@ -112,6 +122,15 @@ mod tests {
         assert_eq!(
             project_for_span(&span("web"), Some("zz"), &projects),
             Err(RouteError::UnknownProject("zz".into()))
+        );
+        assert_eq!(
+            project_for_span(&span("web"), Some("Sea"), &projects),
+            Ok(Some(2))
+        );
+        assert_eq!(
+            project_for_span(&span("web"), Some("b"), &projects),
+            Ok(Some(1)),
+            "an id beats another project's name"
         );
         assert_eq!(project_for_span(&span("web"), None, &projects), Ok(Some(2)));
         assert_eq!(

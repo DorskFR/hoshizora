@@ -2,6 +2,7 @@
 //! background clone + index jobs that move a project to `ready`, and the periodic remote check
 //! that reindexes an opted-in git project when its tracked ref moves.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
@@ -92,6 +93,8 @@ pub struct AppState<Q: GraphQueries> {
     /// Clone + index jobs run one at a time: indexing a large repository is memory heavy.
     index_slot: tokio::sync::Mutex<()>,
     refresh_slot: tokio::sync::Mutex<()>,
+    /// Projects whose spans are being dropped because they are not ready.
+    dropping: Mutex<HashSet<String>>,
     clock: Arc<dyn Clock>,
     changes: watch::Sender<u64>,
 }
@@ -151,6 +154,7 @@ impl<Q: GraphQueries> AppState<Q> {
             save_slot: Mutex::new(()),
             index_slot: tokio::sync::Mutex::new(()),
             refresh_slot: tokio::sync::Mutex::new(()),
+            dropping: Mutex::new(HashSet::new()),
             clock,
             changes: watch::Sender::new(0),
         })
@@ -199,6 +203,22 @@ impl<Q: GraphQueries> AppState<Q> {
             .iter()
             .find(|e| e.project.id == id)
             .map(|e| e.project.clone())
+    }
+
+    /// Every registered project with its state, `None` while it is not ready.
+    pub fn span_targets(&self) -> Vec<(Project, Option<Arc<ProjectState<Q>>>)> {
+        self.read()
+            .iter()
+            .map(|e| (e.project.clone(), e.state.clone()))
+            .collect()
+    }
+
+    /// Whether this is the first span dropped for `id` since it was last ready.
+    pub fn first_drop(&self, id: &str) -> bool {
+        self.dropping
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string())
     }
 
     /// `(id, services, state)` of every project that can receive spans.
@@ -914,6 +934,10 @@ impl<Q: GraphQueries> AppState<Q> {
         fill_counts(&mut entry.project, &state, self.clock.as_ref());
         entry.state = Some(state);
         drop(projects);
+        self.dropping
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
         self.persist();
         Ok(())
     }

@@ -800,20 +800,25 @@ pub fn all_insights<Q: GraphQueries>(
 }
 
 struct Candidate<Q: GraphQueries> {
-    id: String,
-    services: Vec<String>,
-    state: Arc<ProjectState<Q>>,
+    project: Project,
+    /// `None` while the project is not ready.
+    state: Option<Arc<ProjectState<Q>>>,
 }
 
 impl<Q: GraphQueries> ProjectCandidate for Candidate<Q> {
     fn id(&self) -> &str {
-        &self.id
+        &self.project.id
+    }
+    fn name(&self) -> &str {
+        &self.project.name
     }
     fn services(&self) -> &[String] {
-        &self.services
+        &self.project.services
     }
     fn locates(&self, span: &RuntimeSpan) -> bool {
-        self.state.runtime().locates(span)
+        self.state
+            .as_ref()
+            .is_some_and(|s| s.runtime().locates(span))
     }
 }
 
@@ -852,53 +857,55 @@ async fn traces_ingest<Q: GraphQueries>(
         .map(str::to_string)
         .or(q.project);
     let candidates: Vec<Candidate<Q>> = state
-        .candidates()
+        .span_targets()
         .into_iter()
-        .map(|(id, services, state)| Candidate {
-            id,
-            services,
-            state,
-        })
+        .map(|(project, state)| Candidate { project, state })
         .collect();
     let count = spans.len();
     let mut per_project: Vec<Vec<RuntimeSpan>> = vec![Vec::new(); candidates.len()];
     let mut unplaced = 0usize;
+    let mut unroutable = None;
     for span in spans {
         match project_for_span(&span, hint.as_deref(), &candidates) {
             Ok(Some(i)) => per_project[i].push(span),
             Ok(None) => unplaced += 1,
-            Err(e) => return AppError::not_found(&e.to_string()).into_response(),
+            Err(e) => unroutable = Some(e),
         }
     }
+    let mut not_ready = Vec::new();
+    let mut rejected = 0usize;
     for (candidate, spans) in candidates.iter().zip(per_project) {
         if spans.is_empty() {
             continue;
         }
+        let id = &candidate.project.id;
+        let Some(project) = &candidate.state else {
+            if state.first_drop(id) {
+                tracing::warn!(project = id, "dropping spans until the project is ready");
+            }
+            rejected += spans.len();
+            not_ready.push(id.as_str());
+            continue;
+        };
         if let Some(version) = spans.iter().find_map(|s| s.attrs.get("service.version")) {
-            state.note_version(&candidate.id, version);
+            state.note_version(id, version);
         }
-        let now = candidate.state.now();
-        let events = candidate.state.runtime().ingest(spans, now);
+        let now = project.now();
+        let events = project.runtime().ingest(spans, now);
         for event in events {
-            let _ = candidate.state.events.send(event);
+            let _ = project.events.send(event);
         }
+    }
+    if let Some(e) = unroutable {
+        return AppError::not_found(&e.to_string()).into_response();
     }
     if unplaced > 0 {
         tracing::debug!(spans = unplaced, "dropped spans no project claims");
     }
     tracing::debug!(spans = count, "ingested OTLP export");
-    if content_type
-        .to_ascii_lowercase()
-        .starts_with(otlp::CONTENT_TYPE_JSON)
-    {
-        ([(header::CONTENT_TYPE, otlp::CONTENT_TYPE_JSON)], "{}").into_response()
-    } else {
-        (
-            [(header::CONTENT_TYPE, otlp::CONTENT_TYPE_PROTOBUF)],
-            Bytes::new(),
-        )
-            .into_response()
-    }
+    let reason = format!("project not ready: {}", not_ready.join(", "));
+    let (mime, body) = otlp::response(&content_type, rejected, &reason);
+    ([(header::CONTENT_TYPE, mime)], body).into_response()
 }
 
 async fn runtime_stats<Q: GraphQueries>(Proj(state): Proj<Q>) -> Json<Vec<NodeStats>> {
@@ -971,7 +978,9 @@ mod tests {
         Confidence, Edge, EffectKind, Effects, Language, NodeKind, Span, StateDomain,
     };
     use http_body_util::BodyExt;
-    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use opentelemetry_proto::tonic::collector::trace::v1::{
+        ExportTraceServiceRequest, ExportTraceServiceResponse,
+    };
     use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
     use opentelemetry_proto::tonic::resource::v1::Resource;
     use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, span};
@@ -2298,6 +2307,99 @@ mod tests {
             seen_b += 1;
         }
         assert_eq!((seen_a, seen_b), (1, 3));
+    }
+
+    #[tokio::test]
+    async fn spans_of_a_project_that_is_not_ready_are_dropped_alone() {
+        let (_release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let app_state = AppState::<Fake>::new(
+            temp_dir(),
+            crate::projects::in_process(move |_root| {
+                let _ = gate.lock().unwrap().recv();
+                Ok(Fake::new().graph)
+            }),
+            RuntimeConfig::default(),
+            Default::default(),
+            fake_clock(),
+        );
+        let root = temp_root();
+        let mut ready = path_project("ready", &root);
+        ready.services = vec!["svc-ready".into()];
+        app_state.insert_ready(ready, Fake::new(), root, None);
+        let pending = app_state
+            .add_path(&temp_root(), Some("Pending".into()))
+            .unwrap()
+            .id;
+        let app = router(Arc::clone(&app_state));
+
+        let batch = |trace: u8| {
+            let part = |service: &str, trace| {
+                ExportTraceServiceRequest::decode(export_for(service, trace, vec![]).as_slice())
+                    .unwrap()
+                    .resource_spans
+            };
+            let mut resource_spans = part("other", trace);
+            resource_spans.extend(part("svc-ready", trace + 1));
+            ExportTraceServiceRequest { resource_spans }
+        };
+        let send = |hint: String, mime: &'static str, body: Vec<u8>| {
+            let req = Request::post("/v1/traces")
+                .header(header::CONTENT_TYPE, mime)
+                .header("x-hoshizora-project", hint)
+                .body(Body::from(body))
+                .unwrap();
+            let res = app.clone().oneshot(req);
+            async move {
+                let res = res.await.unwrap();
+                let status = res.status();
+                (status, res.into_body().collect().await.unwrap().to_bytes())
+            }
+        };
+        let ingested = || {
+            app_state
+                .project_state(Some("ready"))
+                .unwrap()
+                .runtime()
+                .traces(10)
+                .len()
+        };
+
+        let (status, body) = send(
+            pending.clone(),
+            otlp::CONTENT_TYPE_PROTOBUF,
+            batch(1).encode_to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let partial = ExportTraceServiceResponse::decode(body)
+            .unwrap()
+            .partial_success
+            .unwrap();
+        assert_eq!(partial.rejected_spans, 1);
+        assert!(partial.error_message.contains(&pending), "{partial:?}");
+        assert_eq!(ingested(), 1);
+
+        let (status, body) = send(
+            "Pending".into(),
+            otlp::CONTENT_TYPE_JSON,
+            serde_json::to_vec(&batch(3)).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["partialSuccess"]["rejectedSpans"], "1");
+        assert_eq!(ingested(), 2);
+
+        let (status, _) = send(
+            "nope".into(),
+            otlp::CONTENT_TYPE_PROTOBUF,
+            batch(5).encode_to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(ingested(), 3, "the placed span is kept");
+        assert!(!app_state.first_drop(&pending), "already logged");
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {

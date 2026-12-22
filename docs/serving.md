@@ -96,4 +96,4 @@ In the viewer, **Live** shows spans as they arrive and **Heat** colours function
 call rate or p95.
 
 With several projects, spans are routed to the project owning their `service.name`, else by the
-`x-hoshizora-project` header or `?project=`, else by where their `code.filepath` resolves.
+`x-hoshizora-project` header or `?project=` (an id or a name), else by where their `code.filepath` resolves.
