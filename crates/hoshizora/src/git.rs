@@ -49,12 +49,43 @@ pub fn validate_url(url: &str, allow_file: bool) -> anyhow::Result<()> {
     }
     let ok = url.starts_with("https://")
         || url.starts_with("ssh://")
-        || (url.starts_with("git@") && url.contains(':'))
+        || is_scp_url(url)
         || (allow_file && url.starts_with("file://"));
     if !ok {
         bail!("url must be https://, ssh:// or git@host:path");
     }
     Ok(())
+}
+
+/// `git@host:path`. With a `/` before the first `:`, git reads the string as a local path.
+fn is_scp_url(url: &str) -> bool {
+    url.strip_prefix("git@")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(host, path)| {
+            !host.is_empty() && !host.starts_with('-') && !host.contains('/') && !path.is_empty()
+        })
+}
+
+/// Equal for two spellings of one repository URL: trailing `/`, `.git` and host case are
+/// ignored, and so is path case on github.com.
+pub fn same_repo_key(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let url = url.strip_suffix(".git").unwrap_or(url);
+    let host_start = url.find("://").map_or(0, |i| i + 3);
+    let separator = if host_start == 0 { ':' } else { '/' };
+    let host_end = url[host_start..]
+        .find(separator)
+        .map_or(url.len(), |i| host_start + i);
+    let authority = url[..host_end].to_ascii_lowercase();
+    let host = authority[host_start..]
+        .rsplit_once('@')
+        .map_or(&authority[host_start..], |(_, h)| h);
+    let path = &url[host_end..];
+    if host == "github.com" {
+        authority + &path.to_ascii_lowercase()
+    } else {
+        authority + path
+    }
 }
 
 pub fn validate_ref(r#ref: &str) -> anyhow::Result<()> {
@@ -444,12 +475,38 @@ mod tests {
             "https://x y",
             "",
             "ext::sh -c 'id'",
+            "git@x/y:z",
+            "git@x/../../tmp/r:y",
+            "git@:a/b",
+            "git@-oProxyCommand=id:a/b",
+            "git@github.com:",
+            "git@github.com",
         ] {
             assert!(validate_url(bad, false).is_err(), "{bad}");
         }
         validate_url("file:///tmp/x", true).unwrap();
         assert!(validate_ref("--upload-pack=x").is_err());
         assert!(validate_ref("main").is_ok());
+    }
+
+    #[test]
+    fn spellings_of_one_repo_share_a_key() {
+        for (a, b) in [
+            ("https://github.com/a/b", "https://github.com/A/B.git/"),
+            ("https://github.com/a/b", "https://GitHub.com/a/b/"),
+            ("git@github.com:a/b", "git@GitHub.com:A/b.git"),
+            ("ssh://git@github.com/a/b", "ssh://git@github.com/A/b.git"),
+            ("https://Git.example/a/b.git", "https://git.example/a/b"),
+        ] {
+            assert_eq!(same_repo_key(a), same_repo_key(b), "{a} {b}");
+        }
+        for (a, b) in [
+            ("https://git.example/a/b", "https://git.example/A/b"),
+            ("https://github.com/a/b", "https://github.com/a/c"),
+            ("https://github.com/a/b", "https://gitlab.com/a/b"),
+        ] {
+            assert_ne!(same_repo_key(a), same_repo_key(b), "{a} {b}");
+        }
     }
 
     #[test]

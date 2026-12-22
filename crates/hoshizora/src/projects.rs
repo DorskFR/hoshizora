@@ -401,12 +401,11 @@ impl<Q: GraphQueries> AppState<Q> {
             git::validate_ref(r).map_err(AppError::bad_request)?;
         }
         let name = req.name.filter(|n| !n.trim().is_empty());
+        let key = git::same_repo_key(&url);
         let merged = {
             let mut projects = self.write();
             let entry = projects.iter_mut().find(|e| match &e.project.source {
-                ProjectSource::Git { url: u, .. } => {
-                    u.trim_end_matches('/') == url.trim_end_matches('/')
-                }
+                ProjectSource::Git { url: u, .. } => git::same_repo_key(u) == key,
                 ProjectSource::Path { .. } => false,
             });
             entry.map(|e| {
@@ -1582,6 +1581,19 @@ mod tests {
             ProjectStatus::Cloning,
             "new ref queues a rebuild"
         );
+        assert_eq!(state.list().len(), 1);
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[tokio::test]
+    async fn another_spelling_of_a_registered_url_is_the_same_project() {
+        let state = fake_state(FakeRemote::new(&[]));
+        let existing = ready_git(&state, "https://github.com/a/b", None, "abc");
+        for url in ["https://github.com/a/b.git", "https://GitHub.com/A/B/"] {
+            let registered = state.register(git_spec(url, None, None)).unwrap();
+            assert_eq!(registered.id, existing.id, "{url}");
+            assert_eq!(registered.source, existing.source, "{url}");
+        }
         assert_eq!(state.list().len(), 1);
         let _ = std::fs::remove_dir_all(&state.data_dir);
     }
