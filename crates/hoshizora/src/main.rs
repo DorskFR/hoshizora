@@ -1,6 +1,8 @@
 mod assets;
 mod disk;
+mod error;
 mod git;
+mod http;
 mod projects;
 mod queries;
 mod server;
