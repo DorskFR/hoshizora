@@ -6,6 +6,7 @@ import Drawer from "./drawer/Drawer.svelte";
 import { DrawerModel } from "./drawer/drawer.svelte";
 import FlowPicker from "./flows/FlowPicker.svelte";
 import { PickerModel } from "./flows/picker.svelte";
+import { shortId } from "./format";
 import { FLOW, IMPACT } from "./graph/colors";
 import { buildView, containersToExpand } from "./graph/lod";
 import { GraphIndex } from "./graph/query";
@@ -20,34 +21,26 @@ import SidePanels from "./panels/SidePanels.svelte";
 import { m } from "./paraglide/messages.js";
 import { formatRoute, parseRoute, type Route } from "./router";
 import { SpanTracker, scheduleReplay } from "./runtime/tracker";
+import Splash from "./shell/Splash.svelte";
+import { SplashModel } from "./shell/splash.svelte";
+import Ticker from "./shell/Ticker.svelte";
+import { TickerModel } from "./shell/ticker.svelte";
 import { type HeatMetric, Store } from "./state";
 import { storyFromFlow } from "./story/build";
+import StoryView from "./story/StoryView.svelte";
+import { StoryModel } from "./story/story.svelte";
 import Toolbar from "./toolbar/Toolbar.svelte";
 import { ToolbarModel } from "./toolbar/toolbar.svelte";
-import type {
-  Edge,
-  Insight,
-  LiveEvent,
-  NodeStats,
-  Project,
-  RuntimeSpan,
-  Story,
-  TraceSummary,
-} from "./types";
-import { fmtMs, h, shortId } from "./ui/dom";
-import { panelResizer } from "./ui/resize";
-import { StoryView } from "./ui/story";
+import type { Edge, Insight, LiveEvent, NodeStats, Project, Story, TraceSummary } from "./types";
 
 interface Mounted {
   applyRoute(r: Route): void;
 }
 
-function splashEl(...lines: (Node | string)[]): HTMLElement {
-  return h("div", { class: "splash" }, h("span", { class: "kanji" }, "星空"), ...lines);
-}
-
 async function boot(app: HTMLElement): Promise<void> {
   startFeedback(() => location.hash || "#/");
+  const splash = new SplashModel();
+  mount(Splash, { target: app, props: { model: splash } });
   const projects = await createProjects();
   let list: Project[] | null = null;
   try {
@@ -75,10 +68,15 @@ async function boot(app: HTMLElement): Promise<void> {
   const open = async (route: Route) => {
     let project: Project | null = null;
     if (route.project !== null) {
-      project = await waitUntilReady(app, projects, route.project);
+      project = await waitUntilReady(splash, projects, route.project);
       if (!project) return;
     }
-    mounted = await mountProject(app, projects.backend(route.project), { project, multi, route });
+    mounted = await mountProject(app, projects.backend(route.project), {
+      project,
+      multi,
+      route,
+      splash,
+    });
   };
 
   if (!shown.home) {
@@ -100,73 +98,52 @@ async function boot(app: HTMLElement): Promise<void> {
 }
 
 async function waitUntilReady(
-  app: HTMLElement,
+  splash: SplashModel,
   projects: ProjectsApi,
   id: string,
 ): Promise<Project | null> {
-  const status = h("span", null, m.main_loading_project());
-  const splash = splashEl(status);
-  app.append(splash);
+  splash.progress(m.main_loading_project());
   for (;;) {
     let p: Project;
     try {
       p = await projects.get(id);
     } catch (err) {
-      splash.replaceChildren(
-        h("span", { class: "kanji" }, "星空"),
-        h(
-          "span",
-          { class: "error" },
-          m.main_unknown_project({ id, error: (err as Error).message }),
-        ),
-        h("a", { href: "#/", class: "button" }, m.toolbar_all_projects()),
-      );
+      splash.fail(m.main_unknown_project({ id, error: (err as Error).message }), { home: true });
       return null;
     }
-    if (p.status === "ready") {
-      splash.remove();
-      return p;
-    }
+    if (p.status === "ready") return p;
     if (p.status === "failed") {
-      splash.replaceChildren(
-        h("span", { class: "kanji" }, "星空"),
-        h(
-          "span",
-          { class: "error" },
-          m.main_index_failed({ name: p.name, error: p.error ?? m.main_unknown_error() }),
-        ),
-        h("a", { href: "#/", class: "button" }, m.toolbar_all_projects()),
-      );
+      const error = p.error ?? m.main_unknown_error();
+      splash.fail(m.main_index_failed({ name: p.name, error }), { home: true });
       return null;
     }
-    status.textContent = m.main_project_status({ name: p.name, status: p.status });
-    await new Promise((r) => setTimeout(r, 1500));
+    splash.progress(m.main_project_status({ name: p.name, status: p.status }));
+    await new Promise((resolve) => setTimeout(resolve, 1500));
   }
 }
 
 async function mountProject(
   app: HTMLElement,
   backend: Backend,
-  ctx: { project: Project | null; multi: boolean; route: Route },
+  ctx: { project: Project | null; multi: boolean; route: Route; splash: SplashModel },
 ): Promise<Mounted> {
   const store = new Store(backend, ctx.project?.name ?? null);
   const projectId = ctx.route.project;
-  const canvasHost = h("div", { class: "canvas" });
-  const splash = splashEl(h("span", null, m.main_loading_graph()));
-  app.append(canvasHost, splash);
+  const canvasHost = document.createElement("div");
+  canvasHost.className = "canvas";
+  app.append(canvasHost);
+  ctx.splash.progress(m.main_loading_graph());
 
   try {
     store.graph = await backend.graph();
   } catch (err) {
-    splash.replaceChildren(
-      h("span", { class: "kanji" }, "星空"),
-      h("span", { class: "error" }, m.main_graph_failed({ error: (err as Error).message })),
-      h("span", { class: "muted" }, m.main_graph_failed_hint()),
-    );
+    ctx.splash.fail(m.main_graph_failed({ error: (err as Error).message }), {
+      hint: m.main_graph_failed_hint(),
+    });
     return { applyRoute: () => undefined };
   }
   store.index = new GraphIndex(store.graph);
-  splash.remove();
+  ctx.splash.hide();
 
   const scene = new Scene(canvasHost, {
     onClick: (id) => store.select(id),
@@ -188,25 +165,8 @@ async function mountProject(
   let stopStream: (() => void) | null = null;
   let replayTimers: number[] = [];
 
-  const ticker = h("ul", {
-    class: "ticker",
-    "aria-label": m.main_recent_spans(),
-    "aria-live": "off",
-  });
-  app.append(ticker);
-  function tick(span: RuntimeSpan): void {
-    const dur = (span.end_unix_nanos - span.start_unix_nanos) / 1e6;
-    const node = span.node ? (store.index.node(span.node)?.name ?? null) : null;
-    const li = h(
-      "li",
-      { class: span.error ? "tick err" : "tick" },
-      h("b", null, span.service),
-      ` · ${node ?? span.name}`,
-      h("span", { class: "muted" }, ` ${fmtMs(dur)}`),
-    );
-    ticker.prepend(li);
-    while (ticker.childElementCount > 10) ticker.lastElementChild?.remove();
-  }
+  const ticker = new TickerModel();
+  mount(Ticker, { target: app, props: { model: ticker, index: store.index } });
 
   const go = (r: Omit<Route, "project">) => {
     location.hash = formatRoute({ ...r, project: projectId });
@@ -217,16 +177,11 @@ async function mountProject(
   const browseFlows = () => {
     picker.open = true;
   };
-  const story = new StoryView(store.index, {
-    select: (id) => store.select(id),
-    close: () => go({ view: "map", node: store.selected }),
-    showOnMap: (s) => showStoryOnMap(s),
-  });
+  const story = new StoryModel(store.index);
   const insights = new InsightsModel(store);
   const traces = new TracesModel(store);
-  const right = h("div", { class: "right" }, panelResizer(app));
   mount(SidePanels, {
-    target: right,
+    target: app,
     props: {
       store,
       node: new NodeModel(store),
@@ -260,7 +215,15 @@ async function mountProject(
       onfit: () => scene.zoomToFit(),
     },
   }) as { focusSearch(): void };
-  app.append(story.el, right);
+  mount(StoryView, {
+    target: app,
+    props: {
+      model: story,
+      onpick: (id: string) => store.select(id),
+      onmap: (s: Story) => showStoryOnMap(s),
+      onclose: () => go({ view: "map", node: store.selected }),
+    },
+  });
   mount(Legend, {
     target: app,
     props: { store, oncolor: (mode: ColorBy) => scene.setColorBy(mode) },
@@ -377,8 +340,8 @@ async function mountProject(
       return;
     }
     if (token !== storyToken) return;
-    story.show(result, { approximate });
-    story.setSelected(id);
+    story.show(result, approximate);
+    story.selected = id;
     if (store.selected !== id) store.select(id);
   }
 
@@ -446,7 +409,7 @@ async function mountProject(
 
   function onLive(ev: LiveEvent): void {
     if (ev.type === "span") {
-      tick(ev.span);
+      ticker.add(ev.span);
       const hops = tracker.record(ev.span);
       if (ev.span.node) {
         const r = rep(ev.span.node);
@@ -470,7 +433,7 @@ async function mountProject(
 
   function setRuntime(on: boolean): void {
     store.runtimeOn = on;
-    ticker.classList.toggle("on", on);
+    ticker.on = on;
     store.emit("runtime", undefined);
     if (on) {
       stopStream = backend.stream(onLive, (open) => {
@@ -557,7 +520,7 @@ async function mountProject(
   store.on("view", rebuildView);
   store.on("selection", (id) => {
     if (story.open) {
-      story.setSelected(id);
+      story.selected = id;
       return;
     }
     const r = id ? rep(id) : null;
@@ -637,6 +600,7 @@ async function mountProject(
 /** Runs the viewer inside `app`; an unexpected failure is shown there. */
 export function start(app: HTMLElement): void {
   boot(app).catch((err) => {
-    app.append(h("div", { class: "error pad" }, String(err)));
+    console.error(err);
+    app.append(String(err));
   });
 }

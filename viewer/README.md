@@ -44,12 +44,14 @@ story is condensed in the browser from `/api/flow` and marked approximate.
 | `src/graph/query.ts` | graph index, `flowFrom`, `impactOf` |
 | `src/graph/filters.ts` | test detection used by the map, search, insights and entrypoints |
 | `src/story/build.ts` | condenses `/api/flow` into a `Story` when the server has no `/api/story` |
+| `src/story/*.svelte` | the story view: header, diagram, steps |
 | `src/story/layout.ts` | sequence-diagram layout: lanes as columns, one row per step, arrow routing |
 | `src/graph/scene.ts` | 3d-force-graph wrapper: cluster force, styles, glows, batched rendering |
 | `src/runtime/tracker.ts` | span→node hop tracking, trace replay schedule, waterfall |
 | `src/home`, `src/toolbar`, `src/panels`, `src/flows`, `src/drawer`, `src/legend` | the screens, in Svelte and tsumikit. State and rules in `*.ts`, markup in `*.svelte` |
-| `src/ui/*` | not yet in Svelte: story view, panel resizer; and formatting helpers |
-| `src/app.css` | loads `styles.css` in a layer below the tsumikit components |
+| `src/shell` | what surrounds them: loading and error screen, live span ticker, side panel width |
+| `src/format.ts` | durations, rates and short ids |
+| `src/app.css` | tsumikit's stylesheet, the page and what `scene.ts` draws; everything else is styled in its component |
 
 Keyboard: `/` search (`⇧⏎` opens the story of the top hit), `e` entrypoints, `s` story of the
 selection, `i` impact, `+` `-` `0` zoom and fit in a story, `Esc` close / clear.

@@ -1,6 +1,6 @@
+import { fmtNanos, fmtRate } from "../format";
 import { m } from "../paraglide/messages.js";
 import type { Edge, Effect, GraphNode, NodeStats } from "../types";
-import { fmtNanos, fmtRate } from "../ui/dom";
 
 export interface Row {
   label: string;

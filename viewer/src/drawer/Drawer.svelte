@@ -1,9 +1,9 @@
 <script lang="ts">
 import { Button, Cluster, Heading, IconButton, Slider, Stack, Text } from "@dorsk/tsumikit";
+import { fmtMs, shortId } from "../format";
 import { m } from "../paraglide/messages.js";
 import { waterfall } from "../runtime/tracker";
 import type { Store } from "../state";
-import { fmtMs, shortId } from "../ui/dom";
 import { type DrawerModel, groupAffected } from "./drawer.svelte";
 import Waterfall from "./Waterfall.svelte";
 

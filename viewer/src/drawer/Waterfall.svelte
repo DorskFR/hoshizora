@@ -1,10 +1,10 @@
 <script lang="ts">
 import { Text } from "@dorsk/tsumikit";
+import { fmtMs } from "../format";
 import type { GraphIndex } from "../graph/query";
 import { m } from "../paraglide/messages.js";
 import { waterfall } from "../runtime/tracker";
 import type { TraceSummary } from "../types";
-import { fmtMs } from "../ui/dom";
 
 let {
   trace,

@@ -45,6 +45,6 @@
     }
   },
   "files": {
-    "includes": ["**", "!src/paraglide", "!tsumikit-lint.baseline.json"]
+    "includes": ["**", "!src/paraglide"]
   }
 }

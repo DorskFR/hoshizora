@@ -1,9 +1,9 @@
 <script lang="ts">
 import { Badge, Card, Checkbox, Disclosure, EmptyState, Stack, Text } from "@dorsk/tsumikit";
+import { shortId } from "../format";
 import { m } from "../paraglide/messages.js";
 import type { Store } from "../state";
 import type { Insight } from "../types";
-import { shortId } from "../ui/dom";
 import { describe } from "./insights-view";
 import type { InsightsModel } from "./lists.svelte";
 import SideList from "./SideList.svelte";

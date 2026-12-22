@@ -1,7 +1,7 @@
 {
   "name": "hoshizora-viewer",
   "private": true,
-  "version": "0.14.4",
+  "version": "0.15.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "check": "npm run paraglide && svelte-kit sync && tsc --noEmit",
     "lint": "biome check src tests e2e playwright.config.ts vite.config.ts && npm run --silent lint:design",
-    "lint:design": "tsumikit-lint --baseline tsumikit-lint.baseline.json src",
+    "lint:design": "tsumikit-lint src",
     "test": "vitest run",
     "test:e2e": "playwright test",
     "readme:shots": "node scripts/readme-screenshots.mjs",

@@ -11,6 +11,7 @@
   "main_loading_graph": "loading graph…",
   "main_graph_failed": "Cannot load the graph: {error}",
   "main_graph_failed_hint": "Run `hoshizora serve`, or open with ?mock for fixtures.",
+  "main_waiting_for_spans": "waiting for spans…",
   "main_recent_spans": "Recent spans",
   "main_batched_nodes": "batched (no picking: expand a file or search)",
   "main_batched_links": "batched links",
