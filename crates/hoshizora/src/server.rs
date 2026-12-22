@@ -226,12 +226,12 @@ pub fn otlp_router<Q: GraphQueries + 'static>(state: Arc<AppState<Q>>) -> Router
 }
 
 fn otlp_routes<Q: GraphQueries + 'static>() -> Router<Arc<AppState<Q>>> {
-    Router::new().route(
-        "/v1/traces",
-        post(traces_ingest::<Q>)
-            .layer(DefaultBodyLimit::max(OTLP_MAX_BODY_BYTES))
-            .layer(span_cors()),
-    )
+    Router::new()
+        .route(
+            "/v1/traces",
+            post(traces_ingest::<Q>).layer(DefaultBodyLimit::max(OTLP_MAX_BODY_BYTES)),
+        )
+        .layer(span_cors())
 }
 
 /// Compressed (wire) size; `otlp::MAX_DECODED_BYTES` bounds what a gzip body may inflate to.
