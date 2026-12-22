@@ -1,7 +1,7 @@
 # HTTP API
 
-Served by `hoshizora serve` on `127.0.0.1:7317`. The same router also listens on the standard
-OTLP/HTTP port `4318` (when free) so stock SDKs export to it with no configuration. All bodies are
+Served by `hoshizora serve` on `127.0.0.1:7317`. The standard OTLP/HTTP port `4318` (when free)
+serves only `POST /v1/traces`, so stock SDKs export to it with no configuration. All bodies are
 JSON; types live in `crates/hoshizora-model`.
 
 ## Server

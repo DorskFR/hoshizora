@@ -11,6 +11,7 @@ use serde_json::Value;
 struct Server {
     child: Child,
     port: u16,
+    otlp_port: u16,
     data: PathBuf,
     logs: Receiver<String>,
 }
@@ -42,12 +43,13 @@ fn scratch(name: &str) -> PathBuf {
 fn serve(project: &Path) -> Server {
     let data = scratch("data");
     let port = free_port();
+    let otlp_port = free_port();
     let mut child = Command::new(env!("CARGO_BIN_EXE_hoshizora"))
         .arg("serve")
         .arg("--data-dir")
         .arg(&data)
         .args(["--port", &port.to_string()])
-        .args(["--otlp-port", &free_port().to_string()])
+        .args(["--otlp-port", &otlp_port.to_string()])
         .args(["--refresh-interval", "0"])
         .arg("--project")
         .arg(project)
@@ -69,12 +71,17 @@ fn serve(project: &Path) -> Server {
     Server {
         child,
         port,
+        otlp_port,
         data,
         logs,
     }
 }
 
 fn http(port: u16, method: &str, path: &str) -> Option<Value> {
+    serde_json::from_str(&http_raw(port, method, path)?.1).ok()
+}
+
+fn http_raw(port: u16, method: &str, path: &str) -> Option<(u16, String)> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     write!(
@@ -84,8 +91,9 @@ fn http(port: u16, method: &str, path: &str) -> Option<Value> {
     .ok()?;
     let mut response = String::new();
     stream.read_to_string(&mut response).ok()?;
-    let (_, body) = response.split_once("\r\n\r\n")?;
-    serde_json::from_str(body).ok()
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    let status = head.split(' ').nth(1)?.parse().ok()?;
+    Some((status, body.to_string()))
 }
 
 fn project(server: &Server) -> Option<Value> {
@@ -127,6 +135,11 @@ fn serve_indexes_and_reindexes_through_the_child_indexer() {
     let id = first["id"].as_str().unwrap().to_string();
     let nodes = first["nodes"].as_u64().unwrap();
     assert!(nodes > 0);
+
+    let otlp = |method, path| http_raw(server.otlp_port, method, path).map(|(status, _)| status);
+    assert_eq!(otlp("GET", "/api/projects"), Some(404));
+    assert_eq!(otlp("POST", "/api/purge"), Some(404));
+    assert_eq!(otlp("POST", "/v1/traces"), Some(200));
 
     std::fs::write(
         src.join("src/lib.rs"),

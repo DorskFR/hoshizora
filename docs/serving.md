@@ -80,7 +80,8 @@ versions, are sent to `<url>/v1/reports`. Unset, the panel is off.
 ## Send spans
 
 hoshizora listens for OTLP/HTTP on its own port and on the standard port 4318, so stock SDKs
-need no configuration. To point them at the main port:
+need no configuration. Port 4318 accepts `POST /v1/traces` and nothing else; the API and the
+viewer stay on the main port. To point SDKs at the main port:
 
 ```sh
 OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:7317
