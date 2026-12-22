@@ -470,6 +470,7 @@ async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
         }
         None => main_srv.await?,
     }
+    state.flush();
     server::persist_all_stats(&state);
     tracing::info!("runtime stats saved");
     Ok(())

@@ -7,6 +7,7 @@ use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -93,6 +94,9 @@ pub struct AppState<Q: GraphQueries> {
     /// Clone + index jobs run one at a time: indexing a large repository is memory heavy.
     index_slot: tokio::sync::Mutex<()>,
     refresh_slot: tokio::sync::Mutex<()>,
+    /// Projects with a queued check for a new version that has not started yet.
+    version_checks: Mutex<HashSet<String>>,
+    save_queued: AtomicBool,
     /// Projects whose spans are being dropped because they are not ready.
     dropping: Mutex<HashSet<String>>,
     clock: Arc<dyn Clock>,
@@ -154,6 +158,8 @@ impl<Q: GraphQueries> AppState<Q> {
             save_slot: Mutex::new(()),
             index_slot: tokio::sync::Mutex::new(()),
             refresh_slot: tokio::sync::Mutex::new(()),
+            version_checks: Mutex::new(HashSet::new()),
+            save_queued: AtomicBool::new(false),
             dropping: Mutex::new(HashSet::new()),
             clock,
             changes: watch::Sender::new(0),
@@ -558,22 +564,65 @@ impl<Q: GraphQueries> AppState<Q> {
         let Some(changed) = self.observe_version(id, version, now) else {
             return;
         };
-        self.persist();
-        if !changed {
+        self.queue_save();
+        if changed {
+            self.queue_version_check(id);
+        }
+    }
+
+    /// Saves the registry shortly, once for all calls made meanwhile: callers are on the span
+    /// ingest path.
+    fn queue_save(self: &Arc<Self>) {
+        if self.save_queued.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(SAVE_DELAY).await;
+            state.save_queued.store(false, Ordering::SeqCst);
+            let _ = tokio::task::spawn_blocking(move || state.persist()).await;
+        });
+    }
+
+    /// Saves now what [`Self::queue_save`] still holds back.
+    pub fn flush(&self) {
+        if self.save_queued.load(Ordering::SeqCst) {
+            self.persist();
+        }
+    }
+
+    fn queue_version_check(self: &Arc<Self>, id: &str) {
+        let first = self
+            .version_checks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string());
+        if !first {
             return;
         }
         let state = Arc::clone(self);
         let id = id.to_string();
         tokio::spawn(async move {
-            if let Err(e) = state.refresh_project(&id).await {
+            let slot = state.refresh_slot.lock().await;
+            state
+                .version_checks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            if let Err(e) = state.check_remote(&id).await {
                 tracing::warn!(project = id, error = %e, "checking remote for new version");
             }
+            drop(slot);
         });
     }
 
     /// Updates the recent versions of `id`: `None` when nothing needs saving, otherwise whether
-    /// the followed version changed.
+    /// the followed version changed. The version comes from any span sender, so one that is long
+    /// or does not parse is ignored and only the last seen are kept.
     fn observe_version(&self, id: &str, version: &str, now: u64) -> Option<bool> {
+        if version.len() > VERSION_MAX_BYTES || parse_version(version).is_none() {
+            return None;
+        }
         let mut projects = self.write();
         let project = &mut projects.iter_mut().find(|e| e.project.id == id)?.project;
         let recent = &mut project.recent_versions;
@@ -604,6 +653,13 @@ impl<Q: GraphQueries> AppState<Q> {
         let before = recent.len();
         recent
             .retain(|v| v.version == version || now.saturating_sub(v.last_seen) < VERSION_TTL_SECS);
+        while recent.len() > VERSIONS_KEPT
+            && let Some(oldest) = (0..recent.len())
+                .filter(|&i| recent[i].version != version)
+                .min_by_key(|&i| recent[i].last_seen)
+        {
+            recent.remove(oldest);
+        }
         dirty |= recent.len() != before;
         let newest = recent
             .iter()
@@ -620,6 +676,11 @@ impl<Q: GraphQueries> AppState<Q> {
     /// Checks run one at a time.
     pub async fn refresh_project(self: &Arc<Self>, id: &str) -> anyhow::Result<Refresh> {
         let _slot = self.refresh_slot.lock().await;
+        self.check_remote(id).await
+    }
+
+    /// [`Self::refresh_project`] for a caller holding `refresh_slot`.
+    async fn check_remote(self: &Arc<Self>, id: &str) -> anyhow::Result<Refresh> {
         let project = self.get(id).context("project was removed")?;
         let ProjectSource::Git {
             url,
@@ -1019,6 +1080,9 @@ fn disk_space(_path: &Path) -> Option<DiskSpace> {
 const VERSION_TTL_SECS: u64 = 24 * 3600;
 /// `last_seen` is refreshed at most this often, which bounds `projects.json` writes.
 const VERSION_TOUCH_SECS: u64 = 60;
+const VERSIONS_KEPT: usize = 16;
+const VERSION_MAX_BYTES: usize = 64;
+const SAVE_DELAY: Duration = Duration::from_secs(5);
 
 /// Orders versions by semver precedence (a pre-release sorts below its release); versions that
 /// do not parse sort below the ones that do, then by text.
@@ -1893,6 +1957,79 @@ mod tests {
         let got = state.get(&p.id).unwrap();
         assert_eq!(got.seen_version.as_deref(), Some("0.32.0-beta.2"));
         assert_eq!(got.recent_versions.len(), 2);
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_versions_is_bounded_and_checked_once() {
+        let remote = FakeRemote::new(&[("HEAD", "abc")]);
+        let state = fake_state(Arc::clone(&remote));
+        let p = ready_git(&state, "file:///nowhere/v/flood", None, "abc");
+        let saved_before = std::fs::read(state.registry_path()).unwrap();
+
+        let slot = state.refresh_slot.lock().await;
+        for n in 0..1_000 {
+            state.note_version(&p.id, &format!("1.0.{n}"));
+        }
+        tokio::task::yield_now().await;
+        let got = state.get(&p.id).unwrap();
+        assert_eq!(got.recent_versions.len(), VERSIONS_KEPT);
+        assert_eq!(got.seen_version.as_deref(), Some("1.0.999"));
+        assert_eq!(
+            std::fs::read(state.registry_path()).unwrap(),
+            saved_before,
+            "nothing is written on the ingest path"
+        );
+        drop(slot);
+        let _ = state.refresh_slot.lock().await;
+        assert_eq!(remote.calls(), 3, "one check: v1.0.999, 1.0.999 and HEAD");
+
+        state.flush();
+        assert_eq!(
+            saved_projects(&state)[0].recent_versions.len(),
+            VERSIONS_KEPT
+        );
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[tokio::test]
+    async fn the_versions_kept_are_the_last_seen() {
+        let state = fake_state(FakeRemote::new(&[]));
+        let p = ready_git(&state, "file:///nowhere/v/kept", None, "abc");
+        for n in 0..VERSIONS_KEPT as u64 {
+            state.observe_version(&p.id, &format!("1.{n}.0"), 1_000 + n);
+        }
+        state.observe_version(&p.id, "1.0.0", 1_100);
+        state.observe_version(&p.id, "0.9.0", 1_101);
+        let kept: Vec<String> = state
+            .get(&p.id)
+            .unwrap()
+            .recent_versions
+            .into_iter()
+            .map(|v| v.version)
+            .collect();
+        assert_eq!(kept.len(), VERSIONS_KEPT);
+        assert!(kept.contains(&"1.0.0".into()), "seen again: {kept:?}");
+        assert!(!kept.contains(&"1.1.0".into()), "the oldest: {kept:?}");
+        assert!(kept.contains(&"0.9.0".into()), "the current one: {kept:?}");
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[tokio::test]
+    async fn implausible_versions_are_ignored() {
+        let state = fake_state(FakeRemote::new(&[]));
+        let p = ready_git(&state, "file:///nowhere/v/odd", None, "abc");
+        let long = format!("1.0.0-{}", "x".repeat(VERSION_MAX_BYTES));
+        for version in ["", "latest", "9f2c1ab", "1.2.3.4", &long] {
+            assert_eq!(state.observe_version(&p.id, version, 10), None, "{version}");
+        }
+        assert!(state.get(&p.id).unwrap().recent_versions.is_empty());
+        for version in ["v1.2.3", "1.2.3-beta.1", "1.2.4+build.5", "2"] {
+            assert!(
+                state.observe_version(&p.id, version, 10).is_some(),
+                "{version}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&state.data_dir);
     }
 
