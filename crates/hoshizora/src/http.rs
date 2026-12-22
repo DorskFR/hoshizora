@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Json, Response};
 use crate::error::{AppError, ErrorKind};
 use crate::graph::GraphQueries;
 use crate::projects::AppState;
-use crate::server::ProjectState;
+use crate::runtime::ProjectState;
 
 /// The project a request addresses: `{project}` in the path, else the first registered one.
 pub struct Proj<Q: GraphQueries>(pub Arc<ProjectState<Q>>);

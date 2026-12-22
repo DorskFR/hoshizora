@@ -5,6 +5,7 @@ mod git;
 mod graph;
 mod http;
 mod projects;
+mod runtime;
 mod server;
 
 use std::io::IsTerminal;
@@ -525,7 +526,7 @@ async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
             Err(e) => tracing::error!(error = %e, "registering {spec:?}"),
         }
     }
-    server::spawn_stats_ticker(Arc::clone(&state));
+    runtime::spawn_stats_ticker(Arc::clone(&state));
     if args.refresh_interval > 0 {
         state.spawn_refresh(Duration::from_secs(args.refresh_interval * 60));
     }
@@ -572,7 +573,7 @@ async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
         None => main_srv.await?,
     }
     state.flush();
-    server::persist_all_stats(&state);
+    runtime::persist_all_stats(&state);
     tracing::info!("runtime stats saved");
     Ok(())
 }

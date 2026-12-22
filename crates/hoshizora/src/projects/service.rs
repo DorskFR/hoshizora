@@ -29,7 +29,7 @@ use crate::disk::{LimitExceeded, dir_size, disk_space};
 use crate::error::AppError;
 use crate::git::{self, GitOptions};
 use crate::graph::GraphQueries;
-use crate::server::ProjectState;
+use crate::runtime::ProjectState;
 
 /// Builds the graph of a source root, writes it to the output path and returns it.
 pub type Indexer = Arc<dyn Fn(&Path, &Path) -> anyhow::Result<Graph> + Send + Sync>;

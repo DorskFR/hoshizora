@@ -17,7 +17,7 @@ use super::service::{DEFAULT_DEPTH, GraphQueries, parse_edge_kinds, parse_effect
 use crate::error::{AppError, bad_request, not_found};
 use crate::http::{Proj, path_param};
 use crate::projects::AppState;
-use crate::server::all_insights;
+use crate::runtime::all_insights;
 
 /// Every graph and query route under `prefix`, resolved against that project's graph.
 pub fn routes<Q: GraphQueries + 'static>(prefix: &str) -> Router<Arc<AppState<Q>>> {
