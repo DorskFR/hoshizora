@@ -5,7 +5,9 @@ use std::io::Read;
 
 use anyhow::{Context, bail};
 use hoshizora_model::{RuntimeSpan, SpanKind};
-use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::collector::trace::v1::{
+    ExportTracePartialSuccess, ExportTraceServiceRequest, ExportTraceServiceResponse,
+};
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
 use opentelemetry_proto::tonic::trace::v1::{Span, span, status};
 use prost::Message;
@@ -70,6 +72,33 @@ pub fn decode_request(
         CONTENT_TYPE_JSON => serde_json::from_slice(body).context("json body"),
         other => bail!("unsupported Content-Type: {other}"),
     }
+}
+
+/// The `Content-Type` and body answering an accepted export of which `rejected` spans were
+/// dropped because of `reason`.
+pub fn response(content_type: &str, rejected: usize, reason: &str) -> (&'static str, Vec<u8>) {
+    let json = content_type
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with(CONTENT_TYPE_JSON);
+    if json {
+        let body = if rejected == 0 {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({ "partialSuccess": {
+                "rejectedSpans": rejected.to_string(),
+                "errorMessage": reason,
+            }})
+        };
+        return (CONTENT_TYPE_JSON, body.to_string().into_bytes());
+    }
+    let response = ExportTraceServiceResponse {
+        partial_success: (rejected > 0).then(|| ExportTracePartialSuccess {
+            rejected_spans: i64::try_from(rejected).unwrap_or(i64::MAX),
+            error_message: reason.to_string(),
+        }),
+    };
+    (CONTENT_TYPE_PROTOBUF, response.encode_to_vec())
 }
 
 pub fn normalise(request: ExportTraceServiceRequest) -> Vec<RuntimeSpan> {

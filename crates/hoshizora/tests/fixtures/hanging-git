@@ -1,0 +1,5 @@
+#!/bin/sh
+for dest; do :; done
+mkdir -p "$dest/.git"
+head -c 3000000 /dev/zero > "$dest/.git/pack"
+sleep 60

@@ -2,24 +2,27 @@
 //! background clone + index jobs that move a project to `ready`, and the periodic remote check
 //! that reindexes an opted-in git project when its tracked ref moves.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use anyhow::Context;
 use hoshizora_model::Graph;
 use hoshizora_model::api::{
-    AddProject, DiskSpace, Project, ProjectSource, ProjectStatus, ProjectStorage, PurgeReport,
-    Purged, SeenVersion, Storage, UpdateProject,
+    AddProject, Project, ProjectSource, ProjectStatus, ProjectStorage, PurgeReport, Purged,
+    SeenVersion, Storage, UpdateProject,
 };
 use hoshizora_model::clock::Clock;
 use hoshizora_runtime::RuntimeConfig;
 use hoshizora_runtime::atomic::write_atomic;
 use tokio::sync::watch;
 
+use crate::disk::{LimitExceeded, dir_size, disk_space};
 use crate::git::{self, GitOptions};
 use crate::queries::GraphQueries;
 use crate::server::{AppError, ProjectState};
@@ -89,9 +92,17 @@ pub struct AppState<Q: GraphQueries> {
     projects: RwLock<Vec<ProjectEntry<Q>>>,
     /// Held from the snapshot to the rename, so the last save always holds the newest state.
     save_slot: Mutex<()>,
-    /// Clone + index jobs run one at a time: indexing a large repository is memory heavy.
+    /// Clones and fetches run one at a time, apart from `index_slot` so that a slow remote does
+    /// not hold up the indexing of other projects.
+    clone_slot: tokio::sync::Mutex<()>,
+    /// Indexing a large repository is memory heavy, so one at a time.
     index_slot: tokio::sync::Mutex<()>,
     refresh_slot: tokio::sync::Mutex<()>,
+    /// Projects with a queued check for a new version that has not started yet.
+    version_checks: Mutex<HashSet<String>>,
+    save_queued: AtomicBool,
+    /// Projects whose spans are being dropped because they are not ready.
+    dropping: Mutex<HashSet<String>>,
     clock: Arc<dyn Clock>,
     changes: watch::Sender<u64>,
 }
@@ -149,8 +160,12 @@ impl<Q: GraphQueries> AppState<Q> {
             remote,
             projects: RwLock::new(Vec::new()),
             save_slot: Mutex::new(()),
+            clone_slot: tokio::sync::Mutex::new(()),
             index_slot: tokio::sync::Mutex::new(()),
             refresh_slot: tokio::sync::Mutex::new(()),
+            version_checks: Mutex::new(HashSet::new()),
+            save_queued: AtomicBool::new(false),
+            dropping: Mutex::new(HashSet::new()),
             clock,
             changes: watch::Sender::new(0),
         })
@@ -199,6 +214,22 @@ impl<Q: GraphQueries> AppState<Q> {
             .iter()
             .find(|e| e.project.id == id)
             .map(|e| e.project.clone())
+    }
+
+    /// Every registered project with its state, `None` while it is not ready.
+    pub fn span_targets(&self) -> Vec<(Project, Option<Arc<ProjectState<Q>>>)> {
+        self.read()
+            .iter()
+            .map(|e| (e.project.clone(), e.state.clone()))
+            .collect()
+    }
+
+    /// Whether this is the first span dropped for `id` since it was last ready.
+    pub fn first_drop(&self, id: &str) -> bool {
+        self.dropping
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string())
     }
 
     /// `(id, services, state)` of every project that can receive spans.
@@ -401,12 +432,11 @@ impl<Q: GraphQueries> AppState<Q> {
             git::validate_ref(r).map_err(AppError::bad_request)?;
         }
         let name = req.name.filter(|n| !n.trim().is_empty());
+        let key = git::same_repo_key(&url);
         let merged = {
             let mut projects = self.write();
             let entry = projects.iter_mut().find(|e| match &e.project.source {
-                ProjectSource::Git { url: u, .. } => {
-                    u.trim_end_matches('/') == url.trim_end_matches('/')
-                }
+                ProjectSource::Git { url: u, .. } => git::same_repo_key(u) == key,
                 ProjectSource::Path { .. } => false,
             });
             entry.map(|e| {
@@ -539,22 +569,65 @@ impl<Q: GraphQueries> AppState<Q> {
         let Some(changed) = self.observe_version(id, version, now) else {
             return;
         };
-        self.persist();
-        if !changed {
+        self.queue_save();
+        if changed {
+            self.queue_version_check(id);
+        }
+    }
+
+    /// Saves the registry shortly, once for all calls made meanwhile: callers are on the span
+    /// ingest path.
+    fn queue_save(self: &Arc<Self>) {
+        if self.save_queued.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(SAVE_DELAY).await;
+            state.save_queued.store(false, Ordering::SeqCst);
+            let _ = tokio::task::spawn_blocking(move || state.persist()).await;
+        });
+    }
+
+    /// Saves now what [`Self::queue_save`] still holds back.
+    pub fn flush(&self) {
+        if self.save_queued.load(Ordering::SeqCst) {
+            self.persist();
+        }
+    }
+
+    fn queue_version_check(self: &Arc<Self>, id: &str) {
+        let first = self
+            .version_checks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string());
+        if !first {
             return;
         }
         let state = Arc::clone(self);
         let id = id.to_string();
         tokio::spawn(async move {
-            if let Err(e) = state.refresh_project(&id).await {
+            let slot = state.refresh_slot.lock().await;
+            state
+                .version_checks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            if let Err(e) = state.check_remote(&id).await {
                 tracing::warn!(project = id, error = %e, "checking remote for new version");
             }
+            drop(slot);
         });
     }
 
     /// Updates the recent versions of `id`: `None` when nothing needs saving, otherwise whether
-    /// the followed version changed.
+    /// the followed version changed. The version comes from any span sender, so one that is long
+    /// or does not parse is ignored and only the last seen are kept.
     fn observe_version(&self, id: &str, version: &str, now: u64) -> Option<bool> {
+        if version.len() > VERSION_MAX_BYTES || parse_version(version).is_none() {
+            return None;
+        }
         let mut projects = self.write();
         let project = &mut projects.iter_mut().find(|e| e.project.id == id)?.project;
         let recent = &mut project.recent_versions;
@@ -585,6 +658,13 @@ impl<Q: GraphQueries> AppState<Q> {
         let before = recent.len();
         recent
             .retain(|v| v.version == version || now.saturating_sub(v.last_seen) < VERSION_TTL_SECS);
+        while recent.len() > VERSIONS_KEPT
+            && let Some(oldest) = (0..recent.len())
+                .filter(|&i| recent[i].version != version)
+                .min_by_key(|&i| recent[i].last_seen)
+        {
+            recent.remove(oldest);
+        }
         dirty |= recent.len() != before;
         let newest = recent
             .iter()
@@ -601,6 +681,11 @@ impl<Q: GraphQueries> AppState<Q> {
     /// Checks run one at a time.
     pub async fn refresh_project(self: &Arc<Self>, id: &str) -> anyhow::Result<Refresh> {
         let _slot = self.refresh_slot.lock().await;
+        self.check_remote(id).await
+    }
+
+    /// [`Self::refresh_project`] for a caller holding `refresh_slot`.
+    async fn check_remote(self: &Arc<Self>, id: &str) -> anyhow::Result<Refresh> {
         let project = self.get(id).context("project was removed")?;
         let ProjectSource::Git {
             url,
@@ -742,21 +827,33 @@ impl<Q: GraphQueries> AppState<Q> {
         Ok(project)
     }
 
-    /// Unregisters the project and deletes its clone and graph.
+    /// Unregisters an idle project and deletes its clone, graph and saved stats. The registry
+    /// lock is held while deleting so the id cannot be registered again before its files are gone.
     pub fn remove(&self, id: &str) -> Result<(), AppError> {
-        let removed = {
+        {
             let mut projects = self.write();
             let i = projects
                 .iter()
                 .position(|e| e.project.id == id)
                 .ok_or_else(|| AppError::not_found("project"))?;
-            projects.remove(i).project
-        };
-        self.persist();
-        let _ = std::fs::remove_file(self.graph_path(id));
-        if matches!(removed.source, ProjectSource::Git { .. }) {
-            let _ = std::fs::remove_dir_all(self.repo_dir(id));
+            let status = projects[i].project.status;
+            if busy(status) {
+                return Err(AppError::not_ready(
+                    status,
+                    "project is being cloned or indexed",
+                ));
+            }
+            let removed = projects.remove(i);
+            if let Some(state) = &removed.state {
+                state.stop_persisting();
+            }
+            remove_with_siblings(&self.graph_path(id));
+            remove_with_siblings(&crate::server::stats_path(&self.data_dir, id));
+            if matches!(removed.project.source, ProjectSource::Git { .. }) {
+                let _ = std::fs::remove_dir_all(self.repo_dir(id));
+            }
         }
+        self.persist();
         Ok(())
     }
 
@@ -862,23 +959,38 @@ impl<Q: GraphQueries> AppState<Q> {
     }
 
     async fn run_job(self: &Arc<Self>, id: &str) -> anyhow::Result<()> {
-        let _slot = self.index_slot.lock().await;
         let project = self.get(id).context("project was removed")?;
         let root = self.root_of(&project);
         let mut commit = None;
         let mut indexed_ref = None;
-        if let ProjectSource::Git { url, r#ref } = &project.source {
+        if let ProjectSource::Git { url, .. } = &project.source {
+            let _slot = self.clone_slot.lock().await;
+            let project = self.get(id).context("project was removed")?;
+            let ProjectSource::Git { r#ref, .. } = &project.source else {
+                anyhow::bail!("project was replaced");
+            };
             let r#ref = project.tracked_ref.as_deref().or(r#ref.as_deref());
             self.set_status(id, ProjectStatus::Cloning, None);
-            if root.join(".git").exists() {
-                git::update(&self.git, url, r#ref, &root).await?;
+            let updated = if root.join(".git").exists() {
+                match git::update(&self.git, url, r#ref, &root).await {
+                    // Shallow fetches pile up in `.git`; a fresh clone holds one commit.
+                    Err(e) if e.is::<LimitExceeded>() => {
+                        tracing::info!(project = id, error = %e, "cloning again");
+                        false
+                    }
+                    result => result.map(|()| true)?,
+                }
             } else {
+                false
+            };
+            if !updated {
                 let _ = std::fs::remove_dir_all(&root);
                 git::clone(&self.git, url, r#ref, &root).await?;
             }
             commit = Some(git::head(&self.git, &root).await?);
             indexed_ref = Some(r#ref.unwrap_or("HEAD").to_string());
         }
+        let _slot = self.index_slot.lock().await;
         if self.get(id).is_none() {
             anyhow::bail!("project was removed");
         }
@@ -915,8 +1027,31 @@ impl<Q: GraphQueries> AppState<Q> {
         fill_counts(&mut entry.project, &state, self.clock.as_ref());
         entry.state = Some(state);
         drop(projects);
+        self.dropping
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
         self.persist();
         Ok(())
+    }
+}
+
+/// Deletes `<id>.json` and what an interrupted write left next to it (`<id>.json.partial`,
+/// `<id>.json.<n>.tmp`).
+fn remove_with_siblings(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let prefix = format!("{name}.");
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(&prefix))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -945,57 +1080,13 @@ fn move_aside(path: &Path, unix_secs: u64) -> std::io::Result<PathBuf> {
     }
 }
 
-/// Bytes under `path` (a file or a tree), symlinks counted as themselves and never followed.
-pub fn dir_size(path: &Path) -> u64 {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if !meta.is_dir() {
-        return meta.len();
-    }
-    let mut total = 0;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if meta.is_dir() {
-                stack.push(entry.path());
-            } else {
-                total += meta.len();
-            }
-        }
-    }
-    total
-}
-
-#[cfg(unix)]
-fn disk_space(path: &Path) -> Option<DiskSpace> {
-    let probe = if path.exists() {
-        path
-    } else {
-        path.parent().filter(|p| p.exists())?
-    };
-    let st = rustix::fs::statvfs(probe).ok()?;
-    Some(DiskSpace {
-        total_bytes: st.f_blocks.saturating_mul(st.f_frsize),
-        free_bytes: st.f_bavail.saturating_mul(st.f_frsize),
-    })
-}
-
-#[cfg(not(unix))]
-fn disk_space(_path: &Path) -> Option<DiskSpace> {
-    None
-}
-
 /// A version not seen for this long no longer counts as deployed.
 const VERSION_TTL_SECS: u64 = 24 * 3600;
 /// `last_seen` is refreshed at most this often, which bounds `projects.json` writes.
 const VERSION_TOUCH_SECS: u64 = 60;
+const VERSIONS_KEPT: usize = 16;
+const VERSION_MAX_BYTES: usize = 64;
+const SAVE_DELAY: Duration = Duration::from_secs(5);
 
 /// Orders versions by semver precedence (a pre-release sorts below its release); versions that
 /// do not parse sort below the ones that do, then by text.
@@ -1319,7 +1410,7 @@ mod tests {
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "one"]);
 
-        let indexer = in_process(|root| crate::build_graph(root, None));
+        let indexer = in_process(|root| crate::build_graph(root, None, None));
         let make_state = || {
             AppState::<crate::queries::GraphIndex>::new(
                 dir.join("data"),
@@ -1490,6 +1581,31 @@ mod tests {
         Arc::new(hoshizora_model::clock::FakeClock::at_secs(1_800_000_000))
     }
 
+    #[tokio::test]
+    async fn a_slow_clone_does_not_hold_up_indexing() {
+        let state = fake_state(FakeRemote::new(&[]));
+        std::fs::create_dir_all(&state.data_dir).unwrap();
+        let cloning = state.clone_slot.lock().await;
+        let git = state
+            .register(git_spec("file:///nowhere/a/b", None, None))
+            .unwrap();
+        let dir = state.data_dir.clone();
+        let path = state.add_path(&dir, None).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            state.wait_until(|list| {
+                list.iter()
+                    .any(|p| p.id == path.id && p.status == ProjectStatus::Ready)
+            }),
+        )
+        .await
+        .expect("indexing waited for the clone");
+        assert_eq!(state.get(&git.id).unwrap().status, ProjectStatus::Cloning);
+        drop(cloning);
+        settle(&state).await;
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
     /// A ready git project at `commit`, inserted without cloning anything.
     fn ready_git(
         state: &Arc<AppState<crate::queries::GraphIndex>>,
@@ -1582,6 +1698,19 @@ mod tests {
             ProjectStatus::Cloning,
             "new ref queues a rebuild"
         );
+        assert_eq!(state.list().len(), 1);
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[tokio::test]
+    async fn another_spelling_of_a_registered_url_is_the_same_project() {
+        let state = fake_state(FakeRemote::new(&[]));
+        let existing = ready_git(&state, "https://github.com/a/b", None, "abc");
+        for url in ["https://github.com/a/b.git", "https://GitHub.com/A/B/"] {
+            let registered = state.register(git_spec(url, None, None)).unwrap();
+            assert_eq!(registered.id, existing.id, "{url}");
+            assert_eq!(registered.source, existing.source, "{url}");
+        }
         assert_eq!(state.list().len(), 1);
         let _ = std::fs::remove_dir_all(&state.data_dir);
     }
@@ -1857,6 +1986,79 @@ mod tests {
         let got = state.get(&p.id).unwrap();
         assert_eq!(got.seen_version.as_deref(), Some("0.32.0-beta.2"));
         assert_eq!(got.recent_versions.len(), 2);
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_versions_is_bounded_and_checked_once() {
+        let remote = FakeRemote::new(&[("HEAD", "abc")]);
+        let state = fake_state(Arc::clone(&remote));
+        let p = ready_git(&state, "file:///nowhere/v/flood", None, "abc");
+        let saved_before = std::fs::read(state.registry_path()).unwrap();
+
+        let slot = state.refresh_slot.lock().await;
+        for n in 0..1_000 {
+            state.note_version(&p.id, &format!("1.0.{n}"));
+        }
+        tokio::task::yield_now().await;
+        let got = state.get(&p.id).unwrap();
+        assert_eq!(got.recent_versions.len(), VERSIONS_KEPT);
+        assert_eq!(got.seen_version.as_deref(), Some("1.0.999"));
+        assert_eq!(
+            std::fs::read(state.registry_path()).unwrap(),
+            saved_before,
+            "nothing is written on the ingest path"
+        );
+        drop(slot);
+        let _ = state.refresh_slot.lock().await;
+        assert_eq!(remote.calls(), 3, "one check: v1.0.999, 1.0.999 and HEAD");
+
+        state.flush();
+        assert_eq!(
+            saved_projects(&state)[0].recent_versions.len(),
+            VERSIONS_KEPT
+        );
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[tokio::test]
+    async fn the_versions_kept_are_the_last_seen() {
+        let state = fake_state(FakeRemote::new(&[]));
+        let p = ready_git(&state, "file:///nowhere/v/kept", None, "abc");
+        for n in 0..VERSIONS_KEPT as u64 {
+            state.observe_version(&p.id, &format!("1.{n}.0"), 1_000 + n);
+        }
+        state.observe_version(&p.id, "1.0.0", 1_100);
+        state.observe_version(&p.id, "0.9.0", 1_101);
+        let kept: Vec<String> = state
+            .get(&p.id)
+            .unwrap()
+            .recent_versions
+            .into_iter()
+            .map(|v| v.version)
+            .collect();
+        assert_eq!(kept.len(), VERSIONS_KEPT);
+        assert!(kept.contains(&"1.0.0".into()), "seen again: {kept:?}");
+        assert!(!kept.contains(&"1.1.0".into()), "the oldest: {kept:?}");
+        assert!(kept.contains(&"0.9.0".into()), "the current one: {kept:?}");
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[tokio::test]
+    async fn implausible_versions_are_ignored() {
+        let state = fake_state(FakeRemote::new(&[]));
+        let p = ready_git(&state, "file:///nowhere/v/odd", None, "abc");
+        let long = format!("1.0.0-{}", "x".repeat(VERSION_MAX_BYTES));
+        for version in ["", "latest", "9f2c1ab", "1.2.3.4", &long] {
+            assert_eq!(state.observe_version(&p.id, version, 10), None, "{version}");
+        }
+        assert!(state.get(&p.id).unwrap().recent_versions.is_empty());
+        for version in ["v1.2.3", "1.2.3-beta.1", "1.2.4+build.5", "2"] {
+            assert!(
+                state.observe_version(&p.id, version, 10).is_some(),
+                "{version}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&state.data_dir);
     }
 

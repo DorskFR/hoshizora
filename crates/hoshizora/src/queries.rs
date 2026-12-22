@@ -47,6 +47,9 @@ impl NodeLookup for GraphIndex {
     fn function_at(&self, file: &str, line: u32) -> Option<&Node> {
         self.0.function_at(file, line)
     }
+    fn code_function_at(&self, file: &str, line: u32) -> Option<&Node> {
+        self.0.code_function_at(file, line)
+    }
     fn functions_named(&self, name: &str) -> Vec<&Node> {
         self.0.functions_named(name)
     }

@@ -4,6 +4,11 @@ Served by `hoshizora serve` on `127.0.0.1:7317`. The standard OTLP/HTTP port `43
 serves only `POST /v1/traces`, so stock SDKs export to it with no configuration. All bodies are
 JSON; types live in `crates/hoshizora-model`.
 
+Web pages of other origins can only post spans: `/v1/traces` answers CORS requests from any
+origin, no other route does. A `POST`, `PATCH` or `DELETE` that a browser marks as coming from
+another origin (`Sec-Fetch-Site`, else `Origin` against `Host`) gets `403`; clients that send
+neither header, such as `curl`, are not affected.
+
 ## Server
 
 | Endpoint | Response |
@@ -25,7 +30,7 @@ or has `failed` get `409 {"error", "status"}`. Errors are JSON `{"error": "..."}
 | POST | `/api/projects` | body `AddProject` (`{url, ref?, name?, services?}`) → `202 Project`. Shallow-clones the git URL into the data dir and indexes it in the background; poll until `status` is `ready` or `failed`. Adding a URL that is already registered returns the existing project. |
 | GET | `/api/projects/{project}` | `Project` |
 | POST | `/api/projects/{project}/reindex` | `202 Project`: fetch the latest commit and rebuild; `409` while a rebuild is already running |
-| DELETE | `/api/projects/{project}` | `204`, removes the clone and the graph |
+| DELETE | `/api/projects/{project}` | `204`, removes the clone, the graph and the saved runtime stats; `409` while cloning or indexing |
 | POST | `/api/projects/{project}/purge` | `Purged` (`{id, freed_bytes}`): deletes the clone of a git project to reclaim disk; the project stays `ready` and its graph keeps being served, `/api/source` answers `410` until a `reindex` clones again. `400` for a path project (local trees are never deleted), `409` while cloning or indexing |
 | POST | `/api/purge` | `PurgeReport` (`{projects: Purged[], freed_bytes}`): purges every idle git project |
 | GET | `/api/storage` | `Storage`: `projects: [{id, clone_bytes, graph_bytes}]` (`clone_bytes` is `null` without a clone), `clone_bytes` and `graph_bytes` totals, and `disk: {total_bytes, free_bytes}` of the data dir's filesystem (`null` off Unix). Walks the clones on each call; `GET /api/projects` never does |
@@ -43,9 +48,11 @@ or `--projects-file <json>` (`HOSHIZORA_PROJECTS_FILE`; an array of `AddProject`
 clone and index in the background like a `POST`. Refs containing `/` need the file form.
 
 Spans go to the project whose `services` contains the resource's `service.name`; otherwise to
-the project named by the `x-hoshizora-project` header or `?project=` on `/v1/traces`; otherwise
+the project whose id or name is in the `x-hoshizora-project` header or `?project=` on
+`/v1/traces` (`404` when there is none, after the other spans were stored); otherwise
 to the project their `code.filepath` resolves in; otherwise to the only project. With several
-projects, spans none of them claims are dropped. Each project
+projects, spans none of them claims are dropped. Spans of a project that is not `ready` are
+dropped and counted in `partial_success` of the `200` answer. Each project
 has its own runtime stats, traces, insights and `runtime/stream`.
 
 ## Graph

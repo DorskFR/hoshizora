@@ -256,8 +256,9 @@ fn by_code_location(
         .parse()
         .ok()?;
     let file = cache.resolve_file(path)?;
-    (line..=line + 2)
-        .find_map(|l| lookup.function_at(file, l))
+    (line..=line.saturating_add(2))
+        .find_map(|l| lookup.code_function_at(file, l))
+        .or_else(|| lookup.function_at(file, line))
         .map(|n| (n.id.clone(), JoinMethod::CodeLocation))
 }
 
@@ -573,6 +574,17 @@ pub(crate) mod tests {
                 })
                 .min_by_key(|n| n.span.map(|s| s.end_line - s.start_line))
         }
+        fn code_function_at(&self, file: &str, line: u32) -> Option<&Node> {
+            self.nodes
+                .iter()
+                .filter(|n| n.kind == NodeKind::Function && n.file.as_deref() == Some(file))
+                .filter(|n| n.name != "<module>")
+                .filter(|n| {
+                    n.span
+                        .is_some_and(|s| s.start_line <= line && line <= s.end_line)
+                })
+                .min_by_key(|n| n.span.map(|s| s.end_line - s.start_line))
+        }
         fn functions_named(&self, name: &str) -> Vec<&Node> {
             self.nodes
                 .iter()
@@ -804,6 +816,37 @@ pub(crate) mod tests {
 
     const LINKED: &str = "fn:src/repo.rs#CollectionRepository::linked_file_paths";
     const QUALITY: &str = "fn:src/repo.rs#CollectionRepository::get_quality_profile_id";
+
+    #[test]
+    fn line_just_above_a_function_joins_it_despite_a_module_node() {
+        const MODULE: &str = "fn:src/repo.rs#<module>";
+        let mut g = adjacent_functions();
+        g.nodes.push(node(
+            MODULE,
+            NodeKind::Function,
+            Some("src/repo.rs"),
+            Some((1, 60)),
+        ));
+        for (line, expected) in [
+            ("7", MODULE),
+            ("8", QUALITY),
+            ("9", QUALITY),
+            ("20", QUALITY),
+            ("21", LINKED),
+            ("41", MODULE),
+        ] {
+            let mut s = span(
+                "db.load",
+                SpanKind::Internal,
+                &[("code.filepath", "src/repo.rs"), ("code.lineno", line)],
+            );
+            assert_eq!(
+                joined_in(&g, &mut s),
+                (Some(expected.into()), Some(JoinMethod::CodeLocation)),
+                "line {line}"
+            );
+        }
+    }
 
     #[test]
     fn code_function_name_beats_line_landing_in_the_neighbour() {

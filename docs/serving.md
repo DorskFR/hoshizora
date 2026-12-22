@@ -53,9 +53,22 @@ A project without a declared `ref` also follows the deployed code: when its span
 `service.version` and the remote has a tag `v<version>` or `<version>`, the project switches to
 that tag. When several deployments report different versions, the newest by semver among those
 seen in the last 24 hours is followed (a pre-release sorts below its release), so a rollback is
-followed once the newer version stops reporting. `GET /api/projects` shows the declared `ref`,
+followed once the newer version stops reporting. The 16 versions seen last are kept; a value over
+64 bytes or that is not a version number is ignored. `GET /api/projects` shows the declared `ref`,
 the `tracked_ref` adopted this way, the `indexed_ref`/`commit` the graph was built from, the
 followed `seen_version` and the `recent_versions` it was picked from, so a stale graph is visible.
+
+## Limits
+
+A project that breaks a limit ends as `failed` with the reason in `error`, and its unfinished
+clone is deleted. 0 disables a limit.
+
+| Option | Env | Default | Limit |
+|---|---|---|---|
+| `--max-repo-bytes` | `HOSHIZORA_MAX_REPO_BYTES` | `400000000` | Size of one clone, `.git` included |
+| `--min-free-bytes` | `HOSHIZORA_MIN_FREE_BYTES` | `100000000` | Free space kept on the data disk |
+| `--max-files` | `HOSHIZORA_MAX_FILES` | `50000` | Source files in one project |
+| `--index-timeout` | `HOSHIZORA_INDEX_TIMEOUT` | `600` | Seconds one index run may take |
 
 ## Reclaim disk
 
@@ -96,4 +109,4 @@ In the viewer, **Live** shows spans as they arrive and **Heat** colours function
 call rate or p95.
 
 With several projects, spans are routed to the project owning their `service.name`, else by the
-`x-hoshizora-project` header or `?project=`, else by where their `code.filepath` resolves.
+`x-hoshizora-project` header or `?project=` (an id or a name), else by where their `code.filepath` resolves.

@@ -8,6 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use tokio::process::Command;
 
+use crate::disk::{DiskLimits, LimitExceeded};
+
 #[derive(Clone, Default)]
 pub struct GitOptions {
     /// `HOSHIZORA_GIT_TOKEN`: sent as basic auth for `https://github.com/` URLs; never logged
@@ -20,11 +22,14 @@ pub struct GitOptions {
     /// doubles after each failed try, up to [`MAX_RETRY_DELAY`].
     pub attempts: u32,
     pub retry_delay: Duration,
+    /// Checked before, during and after a clone or fetch.
+    pub limits: Option<DiskLimits>,
     #[cfg(test)]
     pub program: Option<PathBuf>,
 }
 
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+const LIMIT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 impl GitOptions {
     pub fn from_env() -> Self {
@@ -49,12 +54,43 @@ pub fn validate_url(url: &str, allow_file: bool) -> anyhow::Result<()> {
     }
     let ok = url.starts_with("https://")
         || url.starts_with("ssh://")
-        || (url.starts_with("git@") && url.contains(':'))
+        || is_scp_url(url)
         || (allow_file && url.starts_with("file://"));
     if !ok {
         bail!("url must be https://, ssh:// or git@host:path");
     }
     Ok(())
+}
+
+/// `git@host:path`. With a `/` before the first `:`, git reads the string as a local path.
+fn is_scp_url(url: &str) -> bool {
+    url.strip_prefix("git@")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(host, path)| {
+            !host.is_empty() && !host.starts_with('-') && !host.contains('/') && !path.is_empty()
+        })
+}
+
+/// Equal for two spellings of one repository URL: trailing `/`, `.git` and host case are
+/// ignored, and so is path case on github.com.
+pub fn same_repo_key(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let url = url.strip_suffix(".git").unwrap_or(url);
+    let host_start = url.find("://").map_or(0, |i| i + 3);
+    let separator = if host_start == 0 { ':' } else { '/' };
+    let host_end = url[host_start..]
+        .find(separator)
+        .map_or(url.len(), |i| host_start + i);
+    let authority = url[..host_end].to_ascii_lowercase();
+    let host = authority[host_start..]
+        .rsplit_once('@')
+        .map_or(&authority[host_start..], |(_, h)| h);
+    let path = &url[host_end..];
+    if host == "github.com" {
+        authority + &path.to_ascii_lowercase()
+    } else {
+        authority + path
+    }
 }
 
 pub fn validate_ref(r#ref: &str) -> anyhow::Result<()> {
@@ -155,15 +191,27 @@ fn command(opts: &GitOptions, url: Option<&str>) -> Command {
     cmd
 }
 
-async fn run(opts: &GitOptions, cmd: &mut Command, what: &str) -> anyhow::Result<String> {
-    let fut = cmd.output();
-    let output = match opts.timeout {
-        Some(t) => tokio::time::timeout(t, fut)
-            .await
-            .with_context(|| format!("git {what} timed out after {t:?}"))?,
-        None => fut.await,
-    }
-    .with_context(|| format!("running git {what}"))?;
+/// Runs git, stopping it at the timeout or once `written`, the tree it writes to, breaks the
+/// disk limits.
+async fn run(
+    opts: &GitOptions,
+    cmd: &mut Command,
+    what: &str,
+    written: Option<&Path>,
+) -> anyhow::Result<String> {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let child = cmd.spawn().with_context(|| format!("running git {what}"))?;
+    let pid = child.id();
+    let mut output = std::pin::pin!(child.wait_with_output());
+    let output = tokio::select! {
+        output = &mut output => output.with_context(|| format!("running git {what}"))?,
+        reason = must_stop(opts, what, written) => {
+            kill_group(pid);
+            let _ = output.await;
+            return Err(reason);
+        }
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("git {what} failed: {}", stderr.trim());
@@ -171,18 +219,61 @@ async fn run(opts: &GitOptions, cmd: &mut Command, what: &str) -> anyhow::Result
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+async fn must_stop(opts: &GitOptions, what: &str, written: Option<&Path>) -> anyhow::Error {
+    let started = tokio::time::Instant::now();
+    loop {
+        let left = opts.timeout.map(|t| t.saturating_sub(started.elapsed()));
+        if let (Some(timeout), Some(Duration::ZERO)) = (opts.timeout, left) {
+            return anyhow::anyhow!("git {what} timed out after {timeout:?}");
+        }
+        tokio::time::sleep(left.map_or(LIMIT_CHECK_INTERVAL, |l| l.min(LIMIT_CHECK_INTERVAL)))
+            .await;
+        if let Some(dir) = written
+            && let Err(e) = check_limits(opts, dir).await
+        {
+            return e.into();
+        }
+    }
+}
+
+async fn check_limits(opts: &GitOptions, dir: &Path) -> Result<(), LimitExceeded> {
+    let Some(limits) = opts.limits else {
+        return Ok(());
+    };
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || limits.check(&dir))
+        .await
+        .unwrap_or(Ok(()))
+}
+
+/// Kills git with the transport and pack processes it started, which would otherwise keep
+/// writing to the clone for a moment.
+#[cfg(unix)]
+fn kill_group(pid: Option<u32>) {
+    if let Some(pid) = pid
+        .and_then(|p| i32::try_from(p).ok())
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pid: Option<u32>) {}
+
 /// [`run`], tried again with backoff while it fails with a transient error. `scratch` is
 /// deleted before each new try so a clone starts from an empty destination.
 async fn run_network(
     opts: &GitOptions,
     cmd: &mut Command,
     what: &str,
+    written: Option<&Path>,
     scratch: Option<&Path>,
 ) -> anyhow::Result<String> {
     let mut delay = opts.retry_delay;
     let mut attempt = 1;
     loop {
-        match run(opts, cmd, what).await {
+        match run(opts, cmd, what, written).await {
             Err(e) if attempt < opts.attempts && is_transient(&format!("{e:#}")) => {
                 tracing::warn!(attempt, error = %e, "git {what} failed, retrying in {delay:?}");
                 tokio::time::sleep(delay).await;
@@ -216,13 +307,23 @@ pub async fn clone(
         cmd.args(["--branch", r]);
     }
     cmd.arg("--").arg(url).arg(dest);
+    check_limits(opts, dest).await?;
     tracing::info!(url, dest = %dest.display(), "cloning");
-    run_network(opts, &mut cmd, "clone", Some(dest))
+    let mut result = run_network(opts, &mut cmd, "clone", Some(dest), Some(dest))
         .await
-        .map(drop)
+        .map(drop);
+    if result.is_ok() {
+        result = check_limits(opts, dest).await.map_err(Into::into);
+    }
+    if result.is_err() {
+        // What is left has a `.git` and would be taken for a clone to update.
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    result
 }
 
 /// Fetches the latest commit of `ref` (or the cloned branch) and resets the checkout to it.
+/// After a [`LimitExceeded`] error the clone may be half written.
 pub async fn update(
     opts: &GitOptions,
     url: &str,
@@ -236,11 +337,12 @@ pub async fn update(
         validate_ref(r)?;
         cmd.arg(r);
     }
-    run_network(opts, &mut cmd, "fetch", None).await?;
+    run_network(opts, &mut cmd, "fetch", Some(dest), None).await?;
     let mut cmd = command(opts, None);
     cmd.current_dir(dest)
         .args(["reset", "--hard", "--quiet", "FETCH_HEAD"]);
-    run(opts, &mut cmd, "reset").await.map(drop)
+    run(opts, &mut cmd, "reset", Some(dest)).await?;
+    check_limits(opts, dest).await.map_err(Into::into)
 }
 
 /// Commit `ref` (a branch, tag or `HEAD`) points at on the remote, without a clone; `None`
@@ -261,7 +363,7 @@ pub async fn ls_remote(
             .arg(format!("refs/tags/{ref}", ref = r#ref))
             .arg(format!("refs/tags/{ref}^{{}}", ref = r#ref));
     }
-    let out = run_network(opts, &mut cmd, "ls-remote", None).await?;
+    let out = run_network(opts, &mut cmd, "ls-remote", None, None).await?;
     Ok(parse_ls_remote(&out, r#ref))
 }
 
@@ -288,7 +390,7 @@ fn parse_ls_remote(out: &str, r#ref: &str) -> Option<String> {
 pub async fn head(opts: &GitOptions, dest: &Path) -> anyhow::Result<String> {
     let mut cmd = command(opts, None);
     cmd.current_dir(dest).args(["rev-parse", "HEAD"]);
-    run(opts, &mut cmd, "rev-parse").await
+    run(opts, &mut cmd, "rev-parse", None).await
 }
 
 /// Extracts `rev` of a local repository into `dest` with `git archive | tar`, without touching
@@ -444,12 +546,38 @@ mod tests {
             "https://x y",
             "",
             "ext::sh -c 'id'",
+            "git@x/y:z",
+            "git@x/../../tmp/r:y",
+            "git@:a/b",
+            "git@-oProxyCommand=id:a/b",
+            "git@github.com:",
+            "git@github.com",
         ] {
             assert!(validate_url(bad, false).is_err(), "{bad}");
         }
         validate_url("file:///tmp/x", true).unwrap();
         assert!(validate_ref("--upload-pack=x").is_err());
         assert!(validate_ref("main").is_ok());
+    }
+
+    #[test]
+    fn spellings_of_one_repo_share_a_key() {
+        for (a, b) in [
+            ("https://github.com/a/b", "https://github.com/A/B.git/"),
+            ("https://github.com/a/b", "https://GitHub.com/a/b/"),
+            ("git@github.com:a/b", "git@GitHub.com:A/b.git"),
+            ("ssh://git@github.com/a/b", "ssh://git@github.com/A/b.git"),
+            ("https://Git.example/a/b.git", "https://git.example/a/b"),
+        ] {
+            assert_eq!(same_repo_key(a), same_repo_key(b), "{a} {b}");
+        }
+        for (a, b) in [
+            ("https://git.example/a/b", "https://git.example/A/b"),
+            ("https://github.com/a/b", "https://github.com/a/c"),
+            ("https://github.com/a/b", "https://gitlab.com/a/b"),
+        ] {
+            assert_ne!(same_repo_key(a), same_repo_key(b), "{a} {b}");
+        }
     }
 
     #[test]
@@ -628,6 +756,73 @@ mod tests {
             !dest.exists(),
             "the partial clone was cleared before retrying"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `git` that writes 3 MB into the destination, then hangs in a child process.
+    fn hanging_git(name: &str) -> (GitOptions, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "hoshizora-hanging-{name}-{}-{}",
+            std::process::id(),
+            unique()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = GitOptions {
+            attempts: 1,
+            program: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hanging-git")),
+            ..Default::default()
+        };
+        (opts, dir)
+    }
+
+    fn limits(max_repo_bytes: u64, min_free_bytes: u64) -> Option<DiskLimits> {
+        Some(DiskLimits {
+            max_repo_bytes,
+            min_free_bytes,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_clone_over_the_size_limit_is_stopped_and_deleted() {
+        let (mut opts, dir) = hanging_git("size");
+        opts.limits = limits(2_000_000, 0);
+        let dest = dir.join("dest");
+        let cloning = clone(&opts, "https://github.com/a/b", None, &dest);
+        let err = tokio::time::timeout(Duration::from_secs(30), cloning)
+            .await
+            .expect("git was not stopped")
+            .unwrap_err();
+        assert!(err.is::<LimitExceeded>(), "{err:#}");
+        assert!(err.to_string().contains("larger than 2 MB"), "{err:#}");
+        assert!(!is_transient(&err.to_string()));
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_clone_is_stopped_at_the_timeout_and_deleted() {
+        let (mut opts, dir) = hanging_git("timeout");
+        opts.timeout = Some(Duration::from_millis(500));
+        let dest = dir.join("dest");
+        let cloning = clone(&opts, "https://github.com/a/b", None, &dest);
+        let err = tokio::time::timeout(Duration::from_secs(30), cloning)
+            .await
+            .expect("git was not stopped")
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out after 500ms"), "{err:#}");
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_clone_does_not_start_on_a_full_disk() {
+        let (mut opts, dir) = fake_git("full", 0, "");
+        opts.limits = limits(u64::MAX, u64::MAX);
+        let err = clone(&opts, "https://github.com/a/b", None, &dir.join("dest"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("must stay free"), "{err:#}");
+        assert!(!dir.join("git.count").exists(), "git never ran");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

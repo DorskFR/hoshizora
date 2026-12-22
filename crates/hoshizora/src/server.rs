@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, RawPathParams, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, RawPathParams, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
@@ -48,6 +49,8 @@ pub struct ProjectState<Q: GraphQueries> {
     graph_json: Bytes,
     slim_graph_json: Bytes,
     stats_restored: AtomicBool,
+    /// Held while the stats file is written; false once the project is removed.
+    persisting: Mutex<bool>,
     clock: Arc<dyn Clock>,
 }
 
@@ -72,6 +75,7 @@ impl<Q: GraphQueries + 'static> ProjectState<Q> {
             graph_json,
             slim_graph_json,
             stats_restored: AtomicBool::new(false),
+            persisting: Mutex::new(true),
             clock,
         })
     }
@@ -104,8 +108,18 @@ impl<Q: GraphQueries + 'static> ProjectState<Q> {
         }
     }
 
+    /// Makes every later [`Self::persist_stats`] do nothing: the ticker and a rebuild may still
+    /// hold this state after its project was removed, or its id registered again.
+    pub fn stop_persisting(&self) {
+        *self.persisting.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+
     /// Writes the aggregates to `path`; nothing is written while there are none.
     pub fn persist_stats(&self, path: &Path) {
+        let persisting = self.persisting.lock().unwrap_or_else(|e| e.into_inner());
+        if !*persisting {
+            return;
+        }
         let snapshot = self.runtime().export_stats(self.now());
         if snapshot.nodes.is_empty() {
             return;
@@ -200,22 +214,24 @@ pub fn router_with<Q: GraphQueries + 'static>(state: Arc<AppState<Q>>, ui: UiCon
         .route("/api/config", get(move || async move { Json(ui) }))
         .route("/api/runtime/stream", get(stream::<Q>))
         .route("/api/projects/{project}/runtime/stream", get(stream::<Q>))
-        .merge(otlp_routes::<Q>())
         .fallback(static_assets)
-        .layer(cors())
+        .layer(middleware::from_fn(refuse_cross_site_writes))
+        .merge(otlp_routes::<Q>())
         .with_state(state)
 }
 
 /// The OTLP port is reachable by every span sender, so it must never serve the API.
 pub fn otlp_router<Q: GraphQueries + 'static>(state: Arc<AppState<Q>>) -> Router {
-    otlp_routes::<Q>().layer(cors()).with_state(state)
+    otlp_routes::<Q>().with_state(state)
 }
 
 fn otlp_routes<Q: GraphQueries + 'static>() -> Router<Arc<AppState<Q>>> {
-    Router::new().route(
-        "/v1/traces",
-        post(traces_ingest::<Q>).layer(DefaultBodyLimit::max(OTLP_MAX_BODY_BYTES)),
-    )
+    Router::new()
+        .route(
+            "/v1/traces",
+            post(traces_ingest::<Q>).layer(DefaultBodyLimit::max(OTLP_MAX_BODY_BYTES)),
+        )
+        .layer(span_cors())
 }
 
 /// Compressed (wire) size; `otlp::MAX_DECODED_BYTES` bounds what a gzip body may inflate to.
@@ -250,14 +266,42 @@ async fn version() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "version": env!("CARGO_PKG_VERSION") }))
 }
 
-/// Browser OTel exporters send credentials, which a wildcard origin would make the browser reject.
-fn cors() -> CorsLayer {
+/// Lets web pages of any origin export spans. Browser OTel exporters send credentials, which a
+/// wildcard origin would make the browser reject. Only for the span route, whose answers carry
+/// no data: on `/api` it would let any site read private source with the visitor's credentials.
+fn span_cors() -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::mirror_request())
         .allow_credentials(true)
         .allow_headers(AllowHeaders::mirror_request())
-        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_methods([Method::POST])
         .max_age(Duration::from_secs(3600))
+}
+
+/// A page of another origin can send a body-less POST such as `/api/purge` without a CORS
+/// preflight, with the visitor's client certificate. Clients that are not browsers send neither
+/// header and pass.
+async fn refuse_cross_site_writes(req: Request, next: Next) -> Response {
+    if !req.method().is_safe() && is_cross_site(req.headers()) {
+        return AppError::forbidden("cross-site requests may not change anything").into_response();
+    }
+    next.run(req).await
+}
+
+fn is_cross_site(headers: &HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return site != "same-origin" && site != "none";
+    }
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return false;
+    };
+    let origin_host = origin
+        .to_str()
+        .ok()
+        .and_then(|o| o.split_once("://"))
+        .map(|(_, host)| host);
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    origin_host.is_none() || origin_host != host
 }
 
 /// Every second while the server runs: restores saved aggregates into projects that have not
@@ -301,6 +345,14 @@ impl AppError {
     pub fn bad_request(msg: impl ToString) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            message: msg.to_string(),
+            project_status: None,
+        }
+    }
+
+    pub fn forbidden(msg: impl ToString) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
             message: msg.to_string(),
             project_status: None,
         }
@@ -387,12 +439,15 @@ async fn update_project<Q: GraphQueries>(
     state.update(&id, req).map(Json)
 }
 
-async fn delete_project<Q: GraphQueries>(
+async fn delete_project<Q: GraphQueries + 'static>(
     State(state): State<Arc<AppState<Q>>>,
     params: RawPathParams,
 ) -> Result<StatusCode, AppError> {
     let id = path_param(&params, "project")?;
-    state.remove(&id).map(|()| StatusCode::NO_CONTENT)
+    tokio::task::spawn_blocking(move || state.remove(&id))
+        .await
+        .map_err(|e| AppError::internal(format!("delete task panicked: {e}")))?
+        .map(|()| StatusCode::NO_CONTENT)
 }
 
 async fn reindex_project<Q: GraphQueries>(
@@ -761,20 +816,25 @@ pub fn all_insights<Q: GraphQueries>(
 }
 
 struct Candidate<Q: GraphQueries> {
-    id: String,
-    services: Vec<String>,
-    state: Arc<ProjectState<Q>>,
+    project: Project,
+    /// `None` while the project is not ready.
+    state: Option<Arc<ProjectState<Q>>>,
 }
 
 impl<Q: GraphQueries> ProjectCandidate for Candidate<Q> {
     fn id(&self) -> &str {
-        &self.id
+        &self.project.id
+    }
+    fn name(&self) -> &str {
+        &self.project.name
     }
     fn services(&self) -> &[String] {
-        &self.services
+        &self.project.services
     }
     fn locates(&self, span: &RuntimeSpan) -> bool {
-        self.state.runtime().locates(span)
+        self.state
+            .as_ref()
+            .is_some_and(|s| s.runtime().locates(span))
     }
 }
 
@@ -813,53 +873,55 @@ async fn traces_ingest<Q: GraphQueries>(
         .map(str::to_string)
         .or(q.project);
     let candidates: Vec<Candidate<Q>> = state
-        .candidates()
+        .span_targets()
         .into_iter()
-        .map(|(id, services, state)| Candidate {
-            id,
-            services,
-            state,
-        })
+        .map(|(project, state)| Candidate { project, state })
         .collect();
     let count = spans.len();
     let mut per_project: Vec<Vec<RuntimeSpan>> = vec![Vec::new(); candidates.len()];
     let mut unplaced = 0usize;
+    let mut unroutable = None;
     for span in spans {
         match project_for_span(&span, hint.as_deref(), &candidates) {
             Ok(Some(i)) => per_project[i].push(span),
             Ok(None) => unplaced += 1,
-            Err(e) => return AppError::not_found(&e.to_string()).into_response(),
+            Err(e) => unroutable = Some(e),
         }
     }
+    let mut not_ready = Vec::new();
+    let mut rejected = 0usize;
     for (candidate, spans) in candidates.iter().zip(per_project) {
         if spans.is_empty() {
             continue;
         }
+        let id = &candidate.project.id;
+        let Some(project) = &candidate.state else {
+            if state.first_drop(id) {
+                tracing::warn!(project = id, "dropping spans until the project is ready");
+            }
+            rejected += spans.len();
+            not_ready.push(id.as_str());
+            continue;
+        };
         if let Some(version) = spans.iter().find_map(|s| s.attrs.get("service.version")) {
-            state.note_version(&candidate.id, version);
+            state.note_version(id, version);
         }
-        let now = candidate.state.now();
-        let events = candidate.state.runtime().ingest(spans, now);
+        let now = project.now();
+        let events = project.runtime().ingest(spans, now);
         for event in events {
-            let _ = candidate.state.events.send(event);
+            let _ = project.events.send(event);
         }
+    }
+    if let Some(e) = unroutable {
+        return AppError::not_found(&e.to_string()).into_response();
     }
     if unplaced > 0 {
         tracing::debug!(spans = unplaced, "dropped spans no project claims");
     }
     tracing::debug!(spans = count, "ingested OTLP export");
-    if content_type
-        .to_ascii_lowercase()
-        .starts_with(otlp::CONTENT_TYPE_JSON)
-    {
-        ([(header::CONTENT_TYPE, otlp::CONTENT_TYPE_JSON)], "{}").into_response()
-    } else {
-        (
-            [(header::CONTENT_TYPE, otlp::CONTENT_TYPE_PROTOBUF)],
-            Bytes::new(),
-        )
-            .into_response()
-    }
+    let reason = format!("project not ready: {}", not_ready.join(", "));
+    let (mime, body) = otlp::response(&content_type, rejected, &reason);
+    ([(header::CONTENT_TYPE, mime)], body).into_response()
 }
 
 async fn runtime_stats<Q: GraphQueries>(Proj(state): Proj<Q>) -> Json<Vec<NodeStats>> {
@@ -932,7 +994,9 @@ mod tests {
         Confidence, Edge, EffectKind, Effects, Language, NodeKind, Span, StateDomain,
     };
     use http_body_util::BodyExt;
-    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use opentelemetry_proto::tonic::collector::trace::v1::{
+        ExportTraceServiceRequest, ExportTraceServiceResponse,
+    };
     use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
     use opentelemetry_proto::tonic::resource::v1::Resource;
     use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, span};
@@ -1059,6 +1123,10 @@ mod tests {
                     && n.span
                         .is_some_and(|s| s.start_line <= line && line <= s.end_line)
             })
+        }
+        fn code_function_at(&self, file: &str, line: u32) -> Option<&Node> {
+            self.function_at(file, line)
+                .filter(|n| n.name != "<module>")
         }
         fn functions_named(&self, name: &str) -> Vec<&Node> {
             self.graph
@@ -1634,26 +1702,106 @@ mod tests {
         let methods = res.headers()[header::ACCESS_CONTROL_ALLOW_METHODS]
             .to_str()
             .unwrap();
-        for m in ["GET", "POST", "OPTIONS"] {
-            assert!(methods.contains(m), "{methods}");
-        }
+        assert_eq!(methods, "POST");
 
         let res = app
             .oneshot(
-                Request::get("/api/graph")
+                Request::post("/v1/traces")
                     .header(header::ORIGIN, "http://localhost:5173")
+                    .header("sec-fetch-site", "cross-site")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(
             res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
             "http://localhost:5173"
         );
+    }
+
+    #[tokio::test]
+    async fn other_origins_get_no_cors_headers_outside_the_span_route() {
+        let (app, _) = app();
+        for (method, uri) in [
+            ("GET", "/api/projects"),
+            ("GET", "/api/source?file=src/lib.rs"),
+            ("GET", "/api/config"),
+            ("GET", "/healthz"),
+            ("OPTIONS", "/api/projects"),
+            ("OPTIONS", "/api/projects/fake"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::ORIGIN, "https://evil.example")
+                        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "DELETE")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            for name in [
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+            ] {
+                assert!(!res.headers().contains_key(&name), "{method} {uri} {name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_site_writes_are_refused() {
+        let (app, _) = app();
+        let send = |method: &str, uri: &str, headers: &[(&str, &str)]| {
+            let mut req = Request::builder().method(method).uri(uri);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            let res = app.clone().oneshot(req.body(Body::empty()).unwrap());
+            async move { res.await.unwrap().status() }
+        };
+        for headers in [
+            &[("sec-fetch-site", "cross-site")][..],
+            &[("sec-fetch-site", "same-site")],
+            &[("origin", "https://evil.example"), ("host", "map.example")],
+            &[("origin", "null"), ("host", "map.example")],
+        ] {
+            for (method, uri) in [
+                ("POST", "/api/purge"),
+                ("POST", "/api/projects/fake/purge"),
+                ("POST", "/api/projects/fake/reindex"),
+                ("POST", "/api/projects"),
+                ("PATCH", "/api/projects/fake"),
+                ("DELETE", "/api/projects/fake"),
+            ] {
+                assert_eq!(
+                    send(method, uri, headers).await,
+                    StatusCode::FORBIDDEN,
+                    "{method} {uri} {headers:?}"
+                );
+            }
+        }
+        for headers in [
+            &[][..],
+            &[("sec-fetch-site", "same-origin")],
+            &[("sec-fetch-site", "none")],
+            &[("origin", "https://map.example"), ("host", "map.example")],
+        ] {
+            assert_eq!(
+                send("POST", "/api/purge", headers).await,
+                StatusCode::OK,
+                "{headers:?}"
+            );
+        }
         assert_eq!(
-            res.headers()[header::ACCESS_CONTROL_ALLOW_CREDENTIALS],
-            "true"
+            send("GET", "/api/graph", &[("sec-fetch-site", "cross-site")]).await,
+            StatusCode::OK
         );
     }
 
@@ -2177,6 +2325,173 @@ mod tests {
         assert_eq!((seen_a, seen_b), (1, 3));
     }
 
+    #[tokio::test]
+    async fn a_removed_project_leaves_nothing_for_its_id() {
+        let app_state = app_state();
+        let app = router(Arc::clone(&app_state));
+        let root = temp_root();
+        let id = app_state.add_path(&root, None).unwrap().id;
+        wait_ready(&app_state, &id).await;
+        let old = app_state.project_state(Some(&id)).unwrap();
+        let loc = vec![
+            kv("code.file.path", "/x/src/lib.rs"),
+            kv("code.line.number", "2"),
+        ];
+        assert_eq!(
+            post_to(&app, "/v1/traces", &[], export_for("svc", 1, loc)).await,
+            StatusCode::OK
+        );
+        let stats = stats_path(&app_state.data_dir, &id);
+        old.persist_stats(&stats);
+        assert!(stats.exists());
+        let graph = app_state.graph_path(&id);
+        for sibling in [
+            graph.with_extension("json.partial"),
+            stats.with_extension("json.1-0.tmp"),
+        ] {
+            std::fs::write(sibling, "x").unwrap();
+        }
+        let neighbour = graph.with_file_name(format!("{id}-2.json"));
+        std::fs::write(&neighbour, "x").unwrap();
+
+        let delete = Request::delete(format!("/api/projects/{id}"));
+        let res = app
+            .clone()
+            .oneshot(delete.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        old.persist_stats(&stats);
+        let left = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
+        assert_eq!(left(stats.parent().unwrap()), 0);
+        assert_eq!(left(graph.parent().unwrap()), 1);
+        assert!(neighbour.exists());
+
+        assert_eq!(app_state.add_path(&root, None).unwrap().id, id);
+        wait_ready(&app_state, &id).await;
+        let new = app_state.project_state(Some(&id)).unwrap();
+        new.restore_stats(&stats);
+        assert!(new.runtime().stats(new.now()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_project_being_rebuilt_cannot_be_removed() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let app_state = AppState::<Fake>::new(
+            temp_dir(),
+            crate::projects::in_process(move |_root| {
+                let _ = gate.lock().unwrap().recv();
+                Ok(Fake::new().graph)
+            }),
+            RuntimeConfig::default(),
+            Default::default(),
+            fake_clock(),
+        );
+        let id = app_state.add_path(&temp_root(), None).unwrap().id;
+        let refused = app_state.remove(&id).unwrap_err();
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert_eq!(refused.project_status, Some(ProjectStatus::Indexing));
+        release.send(()).unwrap();
+        wait_ready(&app_state, &id).await;
+        assert!(app_state.graph_path(&id).exists());
+        app_state.remove(&id).unwrap();
+        assert!(!app_state.graph_path(&id).exists());
+    }
+
+    #[tokio::test]
+    async fn spans_of_a_project_that_is_not_ready_are_dropped_alone() {
+        let (_release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let app_state = AppState::<Fake>::new(
+            temp_dir(),
+            crate::projects::in_process(move |_root| {
+                let _ = gate.lock().unwrap().recv();
+                Ok(Fake::new().graph)
+            }),
+            RuntimeConfig::default(),
+            Default::default(),
+            fake_clock(),
+        );
+        let root = temp_root();
+        let mut ready = path_project("ready", &root);
+        ready.services = vec!["svc-ready".into()];
+        app_state.insert_ready(ready, Fake::new(), root, None);
+        let pending = app_state
+            .add_path(&temp_root(), Some("Pending".into()))
+            .unwrap()
+            .id;
+        let app = router(Arc::clone(&app_state));
+
+        let batch = |trace: u8| {
+            let part = |service: &str, trace| {
+                ExportTraceServiceRequest::decode(export_for(service, trace, vec![]).as_slice())
+                    .unwrap()
+                    .resource_spans
+            };
+            let mut resource_spans = part("other", trace);
+            resource_spans.extend(part("svc-ready", trace + 1));
+            ExportTraceServiceRequest { resource_spans }
+        };
+        let send = |hint: String, mime: &'static str, body: Vec<u8>| {
+            let req = Request::post("/v1/traces")
+                .header(header::CONTENT_TYPE, mime)
+                .header("x-hoshizora-project", hint)
+                .body(Body::from(body))
+                .unwrap();
+            let res = app.clone().oneshot(req);
+            async move {
+                let res = res.await.unwrap();
+                let status = res.status();
+                (status, res.into_body().collect().await.unwrap().to_bytes())
+            }
+        };
+        let ingested = || {
+            app_state
+                .project_state(Some("ready"))
+                .unwrap()
+                .runtime()
+                .traces(10)
+                .len()
+        };
+
+        let (status, body) = send(
+            pending.clone(),
+            otlp::CONTENT_TYPE_PROTOBUF,
+            batch(1).encode_to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let partial = ExportTraceServiceResponse::decode(body)
+            .unwrap()
+            .partial_success
+            .unwrap();
+        assert_eq!(partial.rejected_spans, 1);
+        assert!(partial.error_message.contains(&pending), "{partial:?}");
+        assert_eq!(ingested(), 1);
+
+        let (status, body) = send(
+            "Pending".into(),
+            otlp::CONTENT_TYPE_JSON,
+            serde_json::to_vec(&batch(3)).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["partialSuccess"]["rejectedSpans"], "1");
+        assert_eq!(ingested(), 2);
+
+        let (status, _) = send(
+            "nope".into(),
+            otlp::CONTENT_TYPE_PROTOBUF,
+            batch(5).encode_to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(ingested(), 3, "the placed span is kept");
+        assert!(!app_state.first_drop(&pending), "already logged");
+    }
+
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .current_dir(dir)
@@ -2219,7 +2534,7 @@ mod tests {
             ],
         );
 
-        let indexer = crate::projects::in_process(|root| crate::build_graph(root, None));
+        let indexer = crate::projects::in_process(|root| crate::build_graph(root, None, None));
         let app_state: Arc<AppState<crate::queries::GraphIndex>> = AppState::new(
             dir.join("data"),
             indexer,
@@ -2417,7 +2732,7 @@ mod tests {
         std::fs::create_dir_all(local.join("src")).unwrap();
         std::fs::write(local.join("src/lib.rs"), "pub fn gamma() {}\n").unwrap();
 
-        let indexer = crate::projects::in_process(|root| crate::build_graph(root, None));
+        let indexer = crate::projects::in_process(|root| crate::build_graph(root, None, None));
         let make_state = || {
             AppState::<crate::queries::GraphIndex>::new(
                 dir.join("data"),
