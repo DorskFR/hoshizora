@@ -7,6 +7,7 @@ use hdrhistogram::Histogram;
 use hoshizora_model::{NodeId, NodeStats, RuntimeSpan};
 use serde::{Deserialize, Serialize};
 
+use crate::atomic::write_atomic;
 use crate::store::{StatsUpdate, Timing};
 
 const CPU_ATTRS: [&str; 3] = ["thread.cpu_nanos", "process.cpu.time", "cpu.nanos"];
@@ -222,14 +223,12 @@ pub struct StatsSnapshot {
 }
 
 impl StatsSnapshot {
-    /// Writes to `path` atomically (temp file + rename).
+    /// Writes to `path` atomically.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(self)?)?;
-        std::fs::rename(&tmp, path)?;
+        write_atomic(path, &serde_json::to_vec(self)?)?;
         Ok(())
     }
 
@@ -551,8 +550,12 @@ mod tests {
         let path = dir.join("stats").join("p.json");
 
         let snapshot = table.to_snapshot(123);
+        std::fs::create_dir_all(dir.join("stats")).unwrap();
+        let other_writer = path.with_extension("json.tmp");
+        std::fs::write(&other_writer, b"half").unwrap();
         snapshot.save(&path).unwrap();
-        assert!(!path.with_extension("json.tmp").exists());
+        assert_eq!(std::fs::read(&other_writer).unwrap(), b"half");
+        assert_eq!(std::fs::read_dir(dir.join("stats")).unwrap().count(), 2);
         let loaded = StatsSnapshot::load(&path).unwrap();
         assert_eq!(loaded, snapshot);
 
