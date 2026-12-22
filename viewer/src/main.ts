@@ -39,8 +39,7 @@ function splashEl(...lines: (Node | string)[]): HTMLElement {
   return h("div", { class: "splash" }, h("span", { class: "kanji" }, "星空"), ...lines);
 }
 
-async function boot(): Promise<void> {
-  const app = document.getElementById("app")!;
+async function boot(app: HTMLElement): Promise<void> {
   startFeedback(() => location.hash || "#/");
   const projects = await createProjects();
   let list: Project[] | null = null;
@@ -609,6 +608,9 @@ async function mountProject(
   return { applyRoute };
 }
 
-boot().catch((err) => {
-  document.getElementById("app")!.append(h("div", { class: "error pad" }, String(err)));
-});
+/** Runs the viewer inside `app`; an unexpected failure is shown there. */
+export function start(app: HTMLElement): void {
+  boot(app).catch((err) => {
+    app.append(h("div", { class: "error pad" }, String(err)));
+  });
+}

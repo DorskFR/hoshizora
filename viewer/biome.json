@@ -23,6 +23,14 @@
   },
   "overrides": [
     {
+      "includes": ["**/*.svelte"],
+      "linter": {
+        "rules": {
+          "correctness": { "noUnusedImports": "off", "noUnusedVariables": "off" }
+        }
+      }
+    },
+    {
       "includes": ["e2e/**"],
       "linter": {
         "domains": {

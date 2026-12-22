@@ -1,7 +1,8 @@
 # hoshizora viewer
 
-Vite + TypeScript (no framework) front end for the `hoshizora serve` API. `npm run build`
-writes `dist/` with relative asset paths so the Rust binary can embed it.
+SvelteKit front end for the `hoshizora serve` API: one static page (`adapter-static`, no server
+rendering) that runs in the browser. `npm run build` writes `dist/` with relative asset paths so the
+Rust binary can embed it.
 
 ```sh
 npm install
@@ -9,7 +10,7 @@ npm run dev            # http://localhost:5173, proxies /api and /v1 to 127.0.0.
 HOSHIZORA_API=http://127.0.0.1:7399 npm run dev -- --port 5174   # proxy to another server
 npm run dev -- --open  # same, opens the browser
 npm run build          # -> dist/
-npm run check          # tsc --noEmit
+npm run check          # svelte-kit sync, tsc --noEmit
 npm run lint           # biome
 npm test               # vitest
 ```
@@ -34,6 +35,7 @@ story is condensed in the browser from `/api/flow` and marked approximate.
 
 | Path | Role |
 | --- | --- |
+| `src/routes/+page.svelte` | the page: starts `src/main.ts` in `#app` |
 | `src/types.ts` | TypeScript mirror of `crates/hoshizora-model` |
 | `src/api.ts` | `Backend` and `ProjectsApi` interfaces, HTTP clients, mock switch |
 | `src/router.ts` | hash routes and the per-project API prefix |
