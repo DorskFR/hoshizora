@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cctuiSpawnStory } from "../fixtures/cctui";
 import { HttpBackend, HttpProjects } from "../src/api";
 import { MockProjects } from "../src/mock/backend";
-import { dedent } from "../src/ui/panel";
+import { dedent } from "../src/panels/node-view";
 
 function respond(body: unknown, init: { status?: number; type?: string } = {}) {
   const text = typeof body === "string" ? body : JSON.stringify(body);

@@ -47,7 +47,9 @@ story is condensed in the browser from `/api/flow` and marked approximate.
 | `src/story/layout.ts` | sequence-diagram layout: lanes as columns, one row per step, arrow routing |
 | `src/graph/scene.ts` | 3d-force-graph wrapper: cluster force, styles, glows, batched rendering |
 | `src/runtime/tracker.ts` | span→node hop tracking, trace replay schedule, waterfall |
-| `src/ui/*` | project home, story view, entrypoint picker, toolbar, resizable side panel, map options, drawer, insights/traces lists |
+| `src/panels/*` | side panels in Svelte and tsumikit: selected node, insights, traces. State and rules in `*.ts`, markup in `*.svelte` |
+| `src/ui/*` | not yet in Svelte: project home, story view, entrypoint picker, toolbar, panel resizer, map options, drawer |
+| `src/app.css` | loads `styles.css` in a layer below the tsumikit components |
 
 Keyboard: `/` search (`⇧⏎` opens the story of the top hit), `e` entrypoints, `s` story of the
 selection, `i` impact, `+` `-` `0` zoom and fit in a story, `Esc` close / clear.

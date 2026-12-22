@@ -1,0 +1,3 @@
+/* The hand-written rules style bare elements such as `button`; in a layer they never win over
+   the tsumikit components. */
+@import url("./styles.css") layer(legacy);

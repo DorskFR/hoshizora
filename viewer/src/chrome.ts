@@ -78,7 +78,7 @@ export function brand(tag: "button" | "div", onclick: (() => void) | null): HTML
 
 export function themePicker(): HTMLElement {
   const target = h("span", { class: "theme-picker" });
-  mount(ThemePicker, { target, props: { box: "sm", placement: "bottom-end" } });
+  mount(ThemePicker, { target, props: { box: "md", placement: "bottom-end" } });
   return target;
 }
 
