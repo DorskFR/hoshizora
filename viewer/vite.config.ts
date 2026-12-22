@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { paraglideVitePlugin } from "@inlang/paraglide-js";
-import { svelte } from "@sveltejs/vite-plugin-svelte";
+import adapter from "@sveltejs/adapter-static";
+import { sveltekit } from "@sveltejs/kit/vite";
 import { defineConfig } from "vitest/config";
 
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")) as {
@@ -10,9 +11,8 @@ const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), 
 export default defineConfig(() => {
   const api = process.env.HOSHIZORA_API ?? "http://127.0.0.1:7317";
   return {
-    base: "./",
     plugins: [
-      svelte(),
+      sveltekit({ adapter: adapter({ pages: "dist" }) }),
       paraglideVitePlugin({
         project: "./project.inlang",
         outdir: "./src/paraglide",
@@ -23,7 +23,6 @@ export default defineConfig(() => {
       __UI_VERSION__: JSON.stringify(pkg.version),
     },
     build: {
-      outDir: "dist",
       target: "es2022",
       chunkSizeWarningLimit: 1600,
     },
