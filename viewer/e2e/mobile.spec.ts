@@ -21,7 +21,7 @@ const SURFACES = [
   ".legend",
   ".ticker",
   ".story-head",
-  ".modal",
+  "dialog",
 ];
 
 async function overflowing(page: Page): Promise<string[]> {
@@ -72,7 +72,7 @@ for (const width of [390, 360]) {
     test("the flow picker fits", async ({ page }) => {
       await page.goto(PAGES.map);
       await page.getByRole("button", { name: "▶ Flows" }).click();
-      await expect(page.locator(".modal")).toBeVisible();
+      await expect(page.getByRole("dialog")).toBeVisible();
       expect(await overflowing(page)).toEqual([]);
     });
 

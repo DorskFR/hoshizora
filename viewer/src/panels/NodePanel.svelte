@@ -136,7 +136,7 @@ async function copyQuery(id: string) {
               {m.panel_story()}
             </Button>
           {/if}
-          <Button size="sm" shortcut="i" onclick={() => onimpact(n.id)}>{m.panel_impact()}</Button>
+          <Button size="sm" aria-keyshortcuts="i" onclick={() => onimpact(n.id)}>{m.panel_impact()}</Button>
           <Button size="sm" onclick={() => copyQuery(n.id)}>{m.panel_copy_query()}</Button>
           {#if editor}<Button size="sm" as="a" href={editor}>{m.panel_open_in_editor()}</Button>{/if}
         </Cluster>

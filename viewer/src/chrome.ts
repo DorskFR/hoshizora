@@ -1,11 +1,8 @@
 import "@dorsk/tsumikit/styles/variables.css";
 import "@dorsk/hmm/scoped.css";
 import { init as initFeedback } from "@dorsk/hmm";
-import { ThemePicker } from "@dorsk/tsumikit";
-import { mount } from "svelte";
 import { isMockMode } from "./api";
 import { m } from "./paraglide/messages.js";
-import { h } from "./ui/dom";
 
 export const UI_VERSION = __UI_VERSION__;
 export const PROJECT_KEY = "hoshizora";
@@ -44,42 +41,6 @@ export function versionsLabel(server: string | null): string {
   return server === null
     ? m.chrome_versions_ui_only({ ui: UI_VERSION })
     : m.chrome_versions({ server, ui: UI_VERSION });
-}
-
-export function versionsEl(): HTMLElement {
-  const el = h("span", { class: "versions" }, versionsLabel(null));
-  void serverInfo().then((s) => {
-    el.textContent = versionsLabel(s.version);
-  });
-  return el;
-}
-
-export function logo(size: number): HTMLImageElement {
-  return h("img", { class: "logo", src: "./favicon.svg", alt: "", width: size, height: size });
-}
-
-export function brand(tag: "button" | "div", onclick: (() => void) | null): HTMLElement {
-  return h(
-    tag,
-    {
-      class: "brand",
-      title: onclick ? m.toolbar_all_projects() : "",
-      onclick: () => onclick?.(),
-    },
-    logo(22),
-    h(
-      "span",
-      { class: "brand-text" },
-      h("span", { class: "brand-name" }, "hoshizora"),
-      versionsEl(),
-    ),
-  );
-}
-
-export function themePicker(): HTMLElement {
-  const target = h("span", { class: "theme-picker" });
-  mount(ThemePicker, { target, props: { box: "md", placement: "bottom-end" } });
-  return target;
 }
 
 export function startFeedback(route: () => string): void {

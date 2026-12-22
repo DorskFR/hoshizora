@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { cctuiGraph, cctuiIds } from "../fixtures/cctui";
+import { groupEntrypoints } from "../src/flows/entrypoints";
 import { isTestNode } from "../src/graph/filters";
 import { buildView } from "../src/graph/lod";
 import { GraphIndex } from "../src/graph/query";
 import { EFFECT_KINDS } from "../src/types";
-import { groupEntrypoints } from "../src/ui/entrypoints";
 
 const index = new GraphIndex(cctuiGraph);
 const base = {
