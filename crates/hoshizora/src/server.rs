@@ -2534,7 +2534,7 @@ mod tests {
             ],
         );
 
-        let indexer = crate::projects::in_process(|root| crate::build_graph(root, None));
+        let indexer = crate::projects::in_process(|root| crate::build_graph(root, None, None));
         let app_state: Arc<AppState<crate::queries::GraphIndex>> = AppState::new(
             dir.join("data"),
             indexer,
@@ -2732,7 +2732,7 @@ mod tests {
         std::fs::create_dir_all(local.join("src")).unwrap();
         std::fs::write(local.join("src/lib.rs"), "pub fn gamma() {}\n").unwrap();
 
-        let indexer = crate::projects::in_process(|root| crate::build_graph(root, None));
+        let indexer = crate::projects::in_process(|root| crate::build_graph(root, None, None));
         let make_state = || {
             AppState::<crate::queries::GraphIndex>::new(
                 dir.join("data"),

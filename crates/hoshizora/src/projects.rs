@@ -14,14 +14,15 @@ use std::time::Duration;
 use anyhow::Context;
 use hoshizora_model::Graph;
 use hoshizora_model::api::{
-    AddProject, DiskSpace, Project, ProjectSource, ProjectStatus, ProjectStorage, PurgeReport,
-    Purged, SeenVersion, Storage, UpdateProject,
+    AddProject, Project, ProjectSource, ProjectStatus, ProjectStorage, PurgeReport, Purged,
+    SeenVersion, Storage, UpdateProject,
 };
 use hoshizora_model::clock::Clock;
 use hoshizora_runtime::RuntimeConfig;
 use hoshizora_runtime::atomic::write_atomic;
 use tokio::sync::watch;
 
+use crate::disk::{LimitExceeded, dir_size, disk_space};
 use crate::git::{self, GitOptions};
 use crate::queries::GraphQueries;
 use crate::server::{AppError, ProjectState};
@@ -91,7 +92,10 @@ pub struct AppState<Q: GraphQueries> {
     projects: RwLock<Vec<ProjectEntry<Q>>>,
     /// Held from the snapshot to the rename, so the last save always holds the newest state.
     save_slot: Mutex<()>,
-    /// Clone + index jobs run one at a time: indexing a large repository is memory heavy.
+    /// Clones and fetches run one at a time, apart from `index_slot` so that a slow remote does
+    /// not hold up the indexing of other projects.
+    clone_slot: tokio::sync::Mutex<()>,
+    /// Indexing a large repository is memory heavy, so one at a time.
     index_slot: tokio::sync::Mutex<()>,
     refresh_slot: tokio::sync::Mutex<()>,
     /// Projects with a queued check for a new version that has not started yet.
@@ -156,6 +160,7 @@ impl<Q: GraphQueries> AppState<Q> {
             remote,
             projects: RwLock::new(Vec::new()),
             save_slot: Mutex::new(()),
+            clone_slot: tokio::sync::Mutex::new(()),
             index_slot: tokio::sync::Mutex::new(()),
             refresh_slot: tokio::sync::Mutex::new(()),
             version_checks: Mutex::new(HashSet::new()),
@@ -954,23 +959,38 @@ impl<Q: GraphQueries> AppState<Q> {
     }
 
     async fn run_job(self: &Arc<Self>, id: &str) -> anyhow::Result<()> {
-        let _slot = self.index_slot.lock().await;
         let project = self.get(id).context("project was removed")?;
         let root = self.root_of(&project);
         let mut commit = None;
         let mut indexed_ref = None;
-        if let ProjectSource::Git { url, r#ref } = &project.source {
+        if let ProjectSource::Git { url, .. } = &project.source {
+            let _slot = self.clone_slot.lock().await;
+            let project = self.get(id).context("project was removed")?;
+            let ProjectSource::Git { r#ref, .. } = &project.source else {
+                anyhow::bail!("project was replaced");
+            };
             let r#ref = project.tracked_ref.as_deref().or(r#ref.as_deref());
             self.set_status(id, ProjectStatus::Cloning, None);
-            if root.join(".git").exists() {
-                git::update(&self.git, url, r#ref, &root).await?;
+            let updated = if root.join(".git").exists() {
+                match git::update(&self.git, url, r#ref, &root).await {
+                    // Shallow fetches pile up in `.git`; a fresh clone holds one commit.
+                    Err(e) if e.is::<LimitExceeded>() => {
+                        tracing::info!(project = id, error = %e, "cloning again");
+                        false
+                    }
+                    result => result.map(|()| true)?,
+                }
             } else {
+                false
+            };
+            if !updated {
                 let _ = std::fs::remove_dir_all(&root);
                 git::clone(&self.git, url, r#ref, &root).await?;
             }
             commit = Some(git::head(&self.git, &root).await?);
             indexed_ref = Some(r#ref.unwrap_or("HEAD").to_string());
         }
+        let _slot = self.index_slot.lock().await;
         if self.get(id).is_none() {
             anyhow::bail!("project was removed");
         }
@@ -1058,53 +1078,6 @@ fn move_aside(path: &Path, unix_secs: u64) -> std::io::Result<PathBuf> {
             Err(e) => return Err(e),
         }
     }
-}
-
-/// Bytes under `path` (a file or a tree), symlinks counted as themselves and never followed.
-pub fn dir_size(path: &Path) -> u64 {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if !meta.is_dir() {
-        return meta.len();
-    }
-    let mut total = 0;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if meta.is_dir() {
-                stack.push(entry.path());
-            } else {
-                total += meta.len();
-            }
-        }
-    }
-    total
-}
-
-#[cfg(unix)]
-fn disk_space(path: &Path) -> Option<DiskSpace> {
-    let probe = if path.exists() {
-        path
-    } else {
-        path.parent().filter(|p| p.exists())?
-    };
-    let st = rustix::fs::statvfs(probe).ok()?;
-    Some(DiskSpace {
-        total_bytes: st.f_blocks.saturating_mul(st.f_frsize),
-        free_bytes: st.f_bavail.saturating_mul(st.f_frsize),
-    })
-}
-
-#[cfg(not(unix))]
-fn disk_space(_path: &Path) -> Option<DiskSpace> {
-    None
 }
 
 /// A version not seen for this long no longer counts as deployed.
@@ -1437,7 +1410,7 @@ mod tests {
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "one"]);
 
-        let indexer = in_process(|root| crate::build_graph(root, None));
+        let indexer = in_process(|root| crate::build_graph(root, None, None));
         let make_state = || {
             AppState::<crate::queries::GraphIndex>::new(
                 dir.join("data"),
@@ -1606,6 +1579,31 @@ mod tests {
 
     fn fake_clock() -> Arc<dyn Clock> {
         Arc::new(hoshizora_model::clock::FakeClock::at_secs(1_800_000_000))
+    }
+
+    #[tokio::test]
+    async fn a_slow_clone_does_not_hold_up_indexing() {
+        let state = fake_state(FakeRemote::new(&[]));
+        std::fs::create_dir_all(&state.data_dir).unwrap();
+        let cloning = state.clone_slot.lock().await;
+        let git = state
+            .register(git_spec("file:///nowhere/a/b", None, None))
+            .unwrap();
+        let dir = state.data_dir.clone();
+        let path = state.add_path(&dir, None).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            state.wait_until(|list| {
+                list.iter()
+                    .any(|p| p.id == path.id && p.status == ProjectStatus::Ready)
+            }),
+        )
+        .await
+        .expect("indexing waited for the clone");
+        assert_eq!(state.get(&git.id).unwrap().status, ProjectStatus::Cloning);
+        drop(cloning);
+        settle(&state).await;
+        let _ = std::fs::remove_dir_all(&state.data_dir);
     }
 
     /// A ready git project at `commit`, inserted without cloning anything.

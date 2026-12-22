@@ -58,6 +58,18 @@ followed once the newer version stops reporting. The 16 versions seen last are k
 the `tracked_ref` adopted this way, the `indexed_ref`/`commit` the graph was built from, the
 followed `seen_version` and the `recent_versions` it was picked from, so a stale graph is visible.
 
+## Limits
+
+A project that breaks a limit ends as `failed` with the reason in `error`, and its unfinished
+clone is deleted. 0 disables a limit.
+
+| Option | Env | Default | Limit |
+|---|---|---|---|
+| `--max-repo-bytes` | `HOSHIZORA_MAX_REPO_BYTES` | `400000000` | Size of one clone, `.git` included |
+| `--min-free-bytes` | `HOSHIZORA_MIN_FREE_BYTES` | `100000000` | Free space kept on the data disk |
+| `--max-files` | `HOSHIZORA_MAX_FILES` | `50000` | Source files in one project |
+| `--index-timeout` | `HOSHIZORA_INDEX_TIMEOUT` | `600` | Seconds one index run may take |
+
 ## Reclaim disk
 
 Clones are only needed while indexing and for the source panel, so on a small volume they can be

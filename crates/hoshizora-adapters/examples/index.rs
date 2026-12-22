@@ -25,7 +25,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let start = Instant::now();
-    let report = index_tree_report(path)?;
+    let report = index_tree_report(path, None)?;
     let elapsed = start.elapsed();
     let symbols: usize = report.facts.iter().map(|f| f.symbols.len()).sum();
     let calls: usize = report

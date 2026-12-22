@@ -74,10 +74,12 @@ pub struct IndexReport {
 
 /// Walks `root` (respecting .gitignore, skipping vendored/build dirs) and parses every supported file.
 pub fn index_tree(root: &Path) -> anyhow::Result<Vec<FileFacts>> {
-    Ok(index_tree_report(root)?.facts)
+    Ok(index_tree_report(root, None)?.facts)
 }
 
-pub fn index_tree_report(root: &Path) -> anyhow::Result<IndexReport> {
+/// [`index_tree`] that also lists the files that failed, and refuses a tree with more than
+/// `max_files` source files before parsing any: the facts of all of them are held in memory.
+pub fn index_tree_report(root: &Path, max_files: Option<usize>) -> anyhow::Result<IndexReport> {
     let root = root.canonicalize()?;
     let mut files = Vec::new();
     let walker = ignore::WalkBuilder::new(&root)
@@ -115,6 +117,9 @@ pub fn index_tree_report(root: &Path) -> anyhow::Result<IndexReport> {
             .to_string_lossy()
             .replace('\\', "/");
         files.push((rel, path.to_path_buf(), adapter));
+        if let Some(max) = max_files.filter(|&max| files.len() > max) {
+            anyhow::bail!("more than {max} source files (HOSHIZORA_MAX_FILES)");
+        }
     }
 
     let pool = rayon::ThreadPoolBuilder::new()

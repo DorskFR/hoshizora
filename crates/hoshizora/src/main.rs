@@ -1,4 +1,5 @@
 mod assets;
+mod disk;
 mod git;
 mod projects;
 mod queries;
@@ -8,7 +9,7 @@ use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -18,6 +19,7 @@ use hoshizora_model::clock::{Clock, SystemClock};
 use hoshizora_runtime::{NodeLookup, RuntimeConfig};
 use tracing_subscriber::EnvFilter;
 
+use crate::disk::DiskLimits;
 use crate::git::GitOptions;
 use crate::projects::{AppState, Indexer};
 use crate::queries::{GraphIndex, GraphQueries, parse_edge_kinds, parse_effect_kind};
@@ -37,6 +39,23 @@ struct Cli {
     command: Command,
 }
 
+/// Bounds of one project's clone and index job; 0 disables a bound.
+#[derive(clap::Args)]
+struct Limits {
+    /// Largest clone of one repository, in bytes; a larger one is stopped and deleted.
+    #[arg(long, env = "HOSHIZORA_MAX_REPO_BYTES", default_value_t = 400_000_000)]
+    max_repo_bytes: u64,
+    /// Free space to keep on the data disk, in bytes; no clone starts or goes on below it.
+    #[arg(long, env = "HOSHIZORA_MIN_FREE_BYTES", default_value_t = 100_000_000)]
+    min_free_bytes: u64,
+    /// Most source files in one project.
+    #[arg(long, env = "HOSHIZORA_MAX_FILES", default_value_t = 50_000)]
+    max_files: usize,
+    /// Seconds one index run may take.
+    #[arg(long, env = "HOSHIZORA_INDEX_TIMEOUT", default_value_t = 600)]
+    index_timeout: u64,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Parse a source tree and write the graph.
@@ -50,6 +69,9 @@ enum Command {
         /// Extra effect/route packs (`*.toml`) overriding the builtin ones.
         #[arg(long)]
         packs: Option<PathBuf>,
+        /// Fail instead of indexing a tree with more source files than this.
+        #[arg(long)]
+        max_files: Option<usize>,
     },
     /// Serve the API, the OTLP receiver and the viewer.
     Serve {
@@ -93,6 +115,8 @@ enum Command {
         /// Base URL of the hmm feedback server; the viewer's feedback panel is off when unset.
         #[arg(long, env = "HOSHIZORA_FEEDBACK_ENDPOINT")]
         feedback_endpoint: Option<String>,
+        #[command(flatten)]
+        limits: Limits,
     },
     /// Compare two revisions (source trees or graph files) and print JSON.
     Diff {
@@ -198,7 +222,8 @@ fn main() -> anyhow::Result<()> {
             path,
             output,
             packs,
-        } => cmd_index(&path, &output, packs.as_deref()),
+            max_files,
+        } => cmd_index(&path, &output, packs.as_deref(), max_files),
         Command::Serve {
             graph,
             root,
@@ -212,6 +237,7 @@ fn main() -> anyhow::Result<()> {
             packs,
             refresh_interval,
             feedback_endpoint,
+            limits,
         } => tokio::runtime::Runtime::new()?.block_on(cmd_serve(ServeArgs {
             graph,
             root,
@@ -225,6 +251,7 @@ fn main() -> anyhow::Result<()> {
             packs,
             refresh_interval,
             feedback_endpoint,
+            limits,
         })),
         Command::Diff {
             base,
@@ -250,7 +277,7 @@ fn main() -> anyhow::Result<()> {
 /// A directory is indexed like `hoshizora index`; anything else is loaded as a graph file.
 fn load_or_build(path: &Path, packs: Option<&Path>) -> anyhow::Result<hoshizora_model::Graph> {
     if path.is_dir() {
-        build_graph(path, packs)
+        build_graph(path, packs, None)
     } else {
         hoshizora_core::load(path).with_context(|| format!("loading {}", path.display()))
     }
@@ -291,20 +318,29 @@ fn load_packs(extra: Option<&Path>) -> anyhow::Result<Packs> {
     Ok(packs)
 }
 
-fn build_graph(root: &Path, extra_packs: Option<&Path>) -> anyhow::Result<hoshizora_model::Graph> {
+fn build_graph(
+    root: &Path,
+    extra_packs: Option<&Path>,
+    max_files: Option<usize>,
+) -> anyhow::Result<hoshizora_model::Graph> {
     let root = root
         .canonicalize()
         .with_context(|| format!("root {}", root.display()))?;
     let packs = load_packs(extra_packs)?;
-    let files = hoshizora_adapters::index_tree(&root)?;
+    let files = hoshizora_adapters::index_tree_report(&root, max_files)?.facts;
     let mut graph = hoshizora_core::build_graph(&root, files, &packs);
     graph.meta.generated_at = SystemClock.now_rfc3339();
     Ok(graph)
 }
 
-fn cmd_index(path: &Path, output: &Path, packs: Option<&Path>) -> anyhow::Result<()> {
+fn cmd_index(
+    path: &Path,
+    output: &Path,
+    packs: Option<&Path>,
+    max_files: Option<usize>,
+) -> anyhow::Result<()> {
     let started = Instant::now();
-    let graph = build_graph(path, packs)?;
+    let graph = build_graph(path, packs, max_files)?;
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -338,7 +374,12 @@ fn cmd_index(path: &Path, output: &Path, packs: Option<&Path>) -> anyhow::Result
 
 /// Indexes in a `hoshizora index` child process so the indexing peak is returned to the OS
 /// when it exits instead of staying in the server's heap.
-fn child_indexer(exe: PathBuf, packs: Option<PathBuf>) -> Indexer {
+fn child_indexer(
+    exe: PathBuf,
+    packs: Option<PathBuf>,
+    max_files: Option<usize>,
+    timeout: Option<Duration>,
+) -> Indexer {
     Arc::new(move |root: &Path, output: &Path| {
         let mut partial = output.as_os_str().to_owned();
         partial.push(".partial");
@@ -348,21 +389,63 @@ fn child_indexer(exe: PathBuf, packs: Option<PathBuf>) -> Indexer {
         if let Some(packs) = &packs {
             cmd.arg("--packs").arg(packs);
         }
-        let out = cmd
-            .stdin(std::process::Stdio::null())
-            .output()
-            .with_context(|| format!("running {}", exe.display()))?;
-        if !out.status.success() {
+        if let Some(max) = max_files {
+            cmd.arg("--max-files").arg(max.to_string());
+        }
+        if let Err(e) = run_child(&mut cmd, timeout) {
             let _ = std::fs::remove_file(&partial);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let stderr = stderr.trim();
-            let tail = &stderr[stderr.floor_char_boundary(stderr.len().saturating_sub(2000))..];
-            anyhow::bail!("indexer {}: {tail}", out.status);
+            return Err(e);
         }
         std::fs::rename(&partial, output)
             .with_context(|| format!("moving the graph to {}", output.display()))?;
         hoshizora_core::load(output)
     })
+}
+
+/// Runs the indexer to its end, or kills it at `timeout`. A failure carries the end of its stderr.
+fn run_child(cmd: &mut std::process::Command, timeout: Option<Duration>) -> anyhow::Result<()> {
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("running {}", cmd.get_program().display()))?;
+    let stderr = child.stderr.take();
+    let tail = std::thread::spawn(move || stderr.map(read_tail).unwrap_or_default());
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if let Some(timeout) = timeout.filter(|&t| started.elapsed() >= t) {
+            child.kill()?;
+            child.wait()?;
+            anyhow::bail!("indexer timed out after {timeout:?} (HOSHIZORA_INDEX_TIMEOUT)");
+        }
+        std::thread::sleep(CHILD_POLL_INTERVAL);
+    };
+    if !status.success() {
+        let tail = tail.join().unwrap_or_default();
+        anyhow::bail!(
+            "indexer {status}: {}",
+            String::from_utf8_lossy(&tail).trim()
+        );
+    }
+    Ok(())
+}
+
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// The last 2000 bytes of a stream, read to its end.
+fn read_tail(mut stream: impl std::io::Read) -> Vec<u8> {
+    let mut tail = Vec::new();
+    let mut chunk = [0; 4096];
+    while let Ok(n @ 1..) = stream.read(&mut chunk) {
+        tail.extend_from_slice(&chunk[..n]);
+        tail.drain(..tail.len().saturating_sub(2000));
+    }
+    tail
 }
 
 struct ServeArgs {
@@ -378,16 +461,33 @@ struct ServeArgs {
     packs: Option<PathBuf>,
     refresh_interval: u64,
     feedback_endpoint: Option<String>,
+    limits: Limits,
 }
 
 async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
     let exe = std::env::current_exe().context("locating the hoshizora binary")?;
-    let indexer = child_indexer(exe, args.packs.clone());
+    let limits = &args.limits;
+    let indexer = child_indexer(
+        exe,
+        args.packs.clone(),
+        Some(limits.max_files).filter(|&n| n > 0),
+        Some(Duration::from_secs(limits.index_timeout)).filter(|t| !t.is_zero()),
+    );
+    let git = GitOptions {
+        limits: Some(DiskLimits {
+            max_repo_bytes: match limits.max_repo_bytes {
+                0 => u64::MAX,
+                max => max,
+            },
+            min_free_bytes: limits.min_free_bytes,
+        }),
+        ..GitOptions::from_env()
+    };
     let state: Arc<AppState<GraphIndex>> = AppState::new(
         args.data_dir.clone(),
         indexer,
         RuntimeConfig::default(),
-        GitOptions::from_env(),
+        git,
         Arc::new(SystemClock),
     );
     let restored = state.restore()?;
@@ -426,7 +526,7 @@ async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
     }
     server::spawn_stats_ticker(Arc::clone(&state));
     if args.refresh_interval > 0 {
-        state.spawn_refresh(std::time::Duration::from_secs(args.refresh_interval * 60));
+        state.spawn_refresh(Duration::from_secs(args.refresh_interval * 60));
     }
     let ui = server::UiConfig {
         feedback_endpoint: args
@@ -509,7 +609,7 @@ fn serve_legacy_graph(
 ) -> anyhow::Result<()> {
     let graph = if reindex {
         let root = root.clone().unwrap_or_else(|| PathBuf::from("."));
-        let graph = build_graph(&root, packs)?;
+        let graph = build_graph(&root, packs, None)?;
         if let Some(parent) = graph_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
@@ -655,7 +755,7 @@ fn coverage_case(
                 git::archive(repo, rev, &dir)?;
                 std::fs::write(dir.join(".hoshizora-archived"), "")?;
             }
-            build_graph(&dir, packs)
+            build_graph(&dir, packs, None)
         }
         (None, None) => anyhow::bail!("{side} needs a revision or a graph file"),
     };
@@ -752,4 +852,39 @@ fn cmd_query(graph_path: &Path, query: QueryCommand) -> anyhow::Result<()> {
     };
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hanging_indexer_is_killed_at_the_timeout() {
+        let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hanging-index");
+        let indexer = child_indexer(exe, None, None, Some(Duration::from_millis(200)));
+        let started = Instant::now();
+        let err = indexer(Path::new("/nowhere"), Path::new("/nowhere/graph.json")).unwrap_err();
+        assert!(err.to_string().contains("timed out after 200ms"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn the_tail_of_a_long_stream_is_kept() {
+        let mut text = "x".repeat(1_000_000);
+        text.push_str("the end");
+        let tail = read_tail(text.as_bytes());
+        assert_eq!(tail.len(), 2000);
+        assert!(tail.ends_with(b"the end"));
+    }
+
+    #[test]
+    fn a_tree_with_too_many_files_is_refused() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let err = build_graph(&root, None, Some(2)).unwrap_err();
+        assert!(
+            err.to_string().contains("more than 2 source files"),
+            "{err:#}"
+        );
+        assert!(build_graph(&root, None, Some(1_000)).is_ok());
+    }
 }
