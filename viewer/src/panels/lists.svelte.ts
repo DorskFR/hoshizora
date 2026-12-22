@@ -1,8 +1,8 @@
+import { fmtMs } from "../format";
 import { isTestNode } from "../graph/filters";
 import { m } from "../paraglide/messages.js";
 import type { Store } from "../state";
 import type { Insight, TraceSummary } from "../types";
-import { fmtMs } from "../ui/dom";
 import { groupInsights } from "./insights-view";
 
 export class InsightsModel {

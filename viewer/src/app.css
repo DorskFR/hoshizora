@@ -1,3 +1,146 @@
-/* The hand-written rules style bare elements such as `button`; in a layer they never win over
-   the tsumikit components. */
-@import url("./styles.css") layer(legacy);
+@import url("@dorsk/tsumikit/styles/app.css");
+
+:root {
+  --bar-h: 3rem;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+}
+
+body {
+  font-size: var(--fs-sm);
+}
+
+body.resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+
+#app {
+  position: relative;
+  background:
+    radial-gradient(
+      ellipse at 20% 10%,
+      color-mix(in srgb, var(--c-blue) 12%, transparent),
+      transparent 55%
+    ),
+    radial-gradient(
+      ellipse at 80% 90%,
+      color-mix(in srgb, var(--c-violet) 10%, transparent),
+      transparent 55%
+    ),
+    var(--c-bg);
+}
+
+/* The map: three.js draws in it, and scene.ts adds the labels and tooltips. */
+
+.canvas {
+  position: absolute;
+  inset: var(--bar-h) calc(var(--panel-w, 420px) + var(--sp-5)) 0 0;
+}
+
+body.drawer-open .canvas {
+  bottom: 42vh;
+}
+
+body.story-open .canvas,
+body.story-open .legend,
+body.story-open .drawer {
+  visibility: hidden;
+}
+
+body.resizing .canvas {
+  pointer-events: none;
+}
+
+.canvas .scene-tooltip {
+  background: transparent;
+}
+
+.canvas .tip {
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-md);
+  background: var(--c-bg-elev);
+  color: var(--c-text);
+  font: var(--fs-xs) var(--font-sans);
+}
+
+.canvas .tip .muted {
+  color: var(--c-text-muted);
+}
+
+.labels {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.labels .label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  padding: 0 var(--sp-1);
+  border-radius: var(--r-xs);
+  background: color-mix(in srgb, var(--c-bg) 65%, transparent);
+  color: var(--c-text);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  white-space: nowrap;
+  transform-origin: 0 0;
+}
+
+.labels .label.focus {
+  background: color-mix(in srgb, var(--c-accent) 35%, var(--c-bg));
+  outline: 1px solid var(--c-accent);
+}
+
+.labels .label.aggregate {
+  font-size: var(--fs-sm);
+}
+
+/* Source from the highlighter, whose theme brings its own dark background. */
+
+.code {
+  overflow: auto;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-md);
+}
+
+.code pre {
+  margin: 0;
+  padding: var(--sp-3) 0;
+  font: var(--fs-xs) / 1.5 var(--font-mono);
+  counter-reset: line var(--start, 0);
+}
+
+.code pre.plain-code {
+  padding: var(--sp-3);
+}
+
+.code .line::before {
+  counter-increment: line;
+  content: counter(line);
+  display: inline-block;
+  width: 3em;
+  margin-right: 1em;
+  text-align: right;
+  opacity: 0.45;
+  user-select: none;
+}
+
+@media (max-width: 1023px) {
+  :root {
+    --bar-h: 6.25rem;
+  }
+
+  .canvas {
+    inset: var(--bar-h) 0 0;
+  }
+}

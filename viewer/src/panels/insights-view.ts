@@ -1,6 +1,6 @@
+import { fmtNanos, fmtRate, shortId } from "../format";
 import { m } from "../paraglide/messages.js";
 import type { Insight } from "../types";
-import { fmtNanos, fmtRate, shortId } from "../ui/dom";
 
 const LABELS: Partial<Record<string, () => string>> = {
   inefficient: m.lists_kind_inefficient,

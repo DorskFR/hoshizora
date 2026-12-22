@@ -1,8 +1,8 @@
 <script lang="ts">
 import { Button, Heading, Stack, Text } from "@dorsk/tsumikit";
+import { shortId } from "../format";
 import { m } from "../paraglide/messages.js";
 import type { Edge } from "../types";
-import { shortId } from "../ui/dom";
 import { edgeDetail, listedEdges } from "./node-view";
 
 let {

@@ -1,6 +1,6 @@
 import type { Store } from "../state";
 import type { GraphNode, NodeDetail, NodeStats } from "../types";
-import { highlight, shikiLang } from "../ui/highlight";
+import { highlight, shikiLang } from "./highlight";
 import { dedent } from "./node-view";
 
 const CHILDREN_SHOWN = 200;
