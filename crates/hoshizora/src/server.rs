@@ -49,6 +49,8 @@ pub struct ProjectState<Q: GraphQueries> {
     graph_json: Bytes,
     slim_graph_json: Bytes,
     stats_restored: AtomicBool,
+    /// Held while the stats file is written; false once the project is removed.
+    persisting: Mutex<bool>,
     clock: Arc<dyn Clock>,
 }
 
@@ -73,6 +75,7 @@ impl<Q: GraphQueries + 'static> ProjectState<Q> {
             graph_json,
             slim_graph_json,
             stats_restored: AtomicBool::new(false),
+            persisting: Mutex::new(true),
             clock,
         })
     }
@@ -105,8 +108,18 @@ impl<Q: GraphQueries + 'static> ProjectState<Q> {
         }
     }
 
+    /// Makes every later [`Self::persist_stats`] do nothing: the ticker and a rebuild may still
+    /// hold this state after its project was removed, or its id registered again.
+    pub fn stop_persisting(&self) {
+        *self.persisting.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+
     /// Writes the aggregates to `path`; nothing is written while there are none.
     pub fn persist_stats(&self, path: &Path) {
+        let persisting = self.persisting.lock().unwrap_or_else(|e| e.into_inner());
+        if !*persisting {
+            return;
+        }
         let snapshot = self.runtime().export_stats(self.now());
         if snapshot.nodes.is_empty() {
             return;
@@ -426,12 +439,15 @@ async fn update_project<Q: GraphQueries>(
     state.update(&id, req).map(Json)
 }
 
-async fn delete_project<Q: GraphQueries>(
+async fn delete_project<Q: GraphQueries + 'static>(
     State(state): State<Arc<AppState<Q>>>,
     params: RawPathParams,
 ) -> Result<StatusCode, AppError> {
     let id = path_param(&params, "project")?;
-    state.remove(&id).map(|()| StatusCode::NO_CONTENT)
+    tokio::task::spawn_blocking(move || state.remove(&id))
+        .await
+        .map_err(|e| AppError::internal(format!("delete task panicked: {e}")))?
+        .map(|()| StatusCode::NO_CONTENT)
 }
 
 async fn reindex_project<Q: GraphQueries>(
@@ -2307,6 +2323,80 @@ mod tests {
             seen_b += 1;
         }
         assert_eq!((seen_a, seen_b), (1, 3));
+    }
+
+    #[tokio::test]
+    async fn a_removed_project_leaves_nothing_for_its_id() {
+        let app_state = app_state();
+        let app = router(Arc::clone(&app_state));
+        let root = temp_root();
+        let id = app_state.add_path(&root, None).unwrap().id;
+        wait_ready(&app_state, &id).await;
+        let old = app_state.project_state(Some(&id)).unwrap();
+        let loc = vec![
+            kv("code.file.path", "/x/src/lib.rs"),
+            kv("code.line.number", "2"),
+        ];
+        assert_eq!(
+            post_to(&app, "/v1/traces", &[], export_for("svc", 1, loc)).await,
+            StatusCode::OK
+        );
+        let stats = stats_path(&app_state.data_dir, &id);
+        old.persist_stats(&stats);
+        assert!(stats.exists());
+        let graph = app_state.graph_path(&id);
+        for sibling in [
+            graph.with_extension("json.partial"),
+            stats.with_extension("json.1-0.tmp"),
+        ] {
+            std::fs::write(sibling, "x").unwrap();
+        }
+        let neighbour = graph.with_file_name(format!("{id}-2.json"));
+        std::fs::write(&neighbour, "x").unwrap();
+
+        let delete = Request::delete(format!("/api/projects/{id}"));
+        let res = app
+            .clone()
+            .oneshot(delete.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        old.persist_stats(&stats);
+        let left = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
+        assert_eq!(left(stats.parent().unwrap()), 0);
+        assert_eq!(left(graph.parent().unwrap()), 1);
+        assert!(neighbour.exists());
+
+        assert_eq!(app_state.add_path(&root, None).unwrap().id, id);
+        wait_ready(&app_state, &id).await;
+        let new = app_state.project_state(Some(&id)).unwrap();
+        new.restore_stats(&stats);
+        assert!(new.runtime().stats(new.now()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_project_being_rebuilt_cannot_be_removed() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let app_state = AppState::<Fake>::new(
+            temp_dir(),
+            crate::projects::in_process(move |_root| {
+                let _ = gate.lock().unwrap().recv();
+                Ok(Fake::new().graph)
+            }),
+            RuntimeConfig::default(),
+            Default::default(),
+            fake_clock(),
+        );
+        let id = app_state.add_path(&temp_root(), None).unwrap().id;
+        let refused = app_state.remove(&id).unwrap_err();
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert_eq!(refused.project_status, Some(ProjectStatus::Indexing));
+        release.send(()).unwrap();
+        wait_ready(&app_state, &id).await;
+        assert!(app_state.graph_path(&id).exists());
+        app_state.remove(&id).unwrap();
+        assert!(!app_state.graph_path(&id).exists());
     }
 
     #[tokio::test]

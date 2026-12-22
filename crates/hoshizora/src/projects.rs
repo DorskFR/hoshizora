@@ -822,21 +822,33 @@ impl<Q: GraphQueries> AppState<Q> {
         Ok(project)
     }
 
-    /// Unregisters the project and deletes its clone and graph.
+    /// Unregisters an idle project and deletes its clone, graph and saved stats. The registry
+    /// lock is held while deleting so the id cannot be registered again before its files are gone.
     pub fn remove(&self, id: &str) -> Result<(), AppError> {
-        let removed = {
+        {
             let mut projects = self.write();
             let i = projects
                 .iter()
                 .position(|e| e.project.id == id)
                 .ok_or_else(|| AppError::not_found("project"))?;
-            projects.remove(i).project
-        };
-        self.persist();
-        let _ = std::fs::remove_file(self.graph_path(id));
-        if matches!(removed.source, ProjectSource::Git { .. }) {
-            let _ = std::fs::remove_dir_all(self.repo_dir(id));
+            let status = projects[i].project.status;
+            if busy(status) {
+                return Err(AppError::not_ready(
+                    status,
+                    "project is being cloned or indexed",
+                ));
+            }
+            let removed = projects.remove(i);
+            if let Some(state) = &removed.state {
+                state.stop_persisting();
+            }
+            remove_with_siblings(&self.graph_path(id));
+            remove_with_siblings(&crate::server::stats_path(&self.data_dir, id));
+            if matches!(removed.project.source, ProjectSource::Git { .. }) {
+                let _ = std::fs::remove_dir_all(self.repo_dir(id));
+            }
         }
+        self.persist();
         Ok(())
     }
 
@@ -1001,6 +1013,25 @@ impl<Q: GraphQueries> AppState<Q> {
             .remove(id);
         self.persist();
         Ok(())
+    }
+}
+
+/// Deletes `<id>.json` and what an interrupted write left next to it (`<id>.json.partial`,
+/// `<id>.json.<n>.tmp`).
+fn remove_with_siblings(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let prefix = format!("{name}.");
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(&prefix))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
