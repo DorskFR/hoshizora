@@ -1,0 +1,9 @@
+#!/bin/sh
+# By hand: `gate-once -- .githooks/gate`, then the push skips it.
+set -e
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cd viewer
+npm run check
+npm run lint
+npm test
