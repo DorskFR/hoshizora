@@ -1,0 +1,5 @@
+[advisories]
+ignore = [
+  "RUSTSEC-2026-0459", # libsqlite3-sys: only in the lock file, behind an sqlx driver this example does not enable
+  "RUSTSEC-2023-0071", # rsa: only in the lock file, behind the MySQL driver of sqlx, which this example does not enable
+]
