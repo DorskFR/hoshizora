@@ -1165,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "hoshizora"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1197,7 +1197,7 @@ dependencies = [
 
 [[package]]
 name = "hoshizora-adapters"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "hoshizora-model",
@@ -1217,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "hoshizora-core"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "hoshizora-adapters",
@@ -1229,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "hoshizora-model"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1238,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "hoshizora-runtime"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "flate2",
