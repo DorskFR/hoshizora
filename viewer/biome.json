@@ -45,6 +45,6 @@
     }
   },
   "files": {
-    "includes": ["**", "!src/paraglide"]
+    "includes": ["**", "!src/paraglide", "!src/wire.ts"]
   }
 }

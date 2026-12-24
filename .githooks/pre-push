@@ -1,4 +1,6 @@
 #!/bin/sh
-# Checked at every push, also of a passed tree: the advisories change while the tree does not.
+# CI runs clippy and the tests. The advisories change while the tree does not, so look every time.
+set -e
 if command -v audit-locks >/dev/null; then audit-locks </dev/null || exit 1; fi
-exec $(command -v gate-once && echo --pushed --) .githooks/gate
+cargo fmt --all --check
+npm --prefix viewer run --silent lint

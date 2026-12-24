@@ -24,7 +24,7 @@ const title = $derived.by(() => {
     });
   return m.drawer_trace_title({
     id: v.trace.trace_id,
-    root: v.trace.root,
+    root: v.trace.root ?? "",
     duration: fmtMs(waterfall(v.trace.spans).totalMs),
     count: v.trace.spans.length,
   });

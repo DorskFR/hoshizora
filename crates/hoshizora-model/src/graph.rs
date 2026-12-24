@@ -15,6 +15,7 @@ pub type NodeId = String;
 pub const GRAPH_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct Graph {
     pub meta: GraphMeta,
     pub nodes: Vec<Node>,
@@ -29,6 +30,7 @@ pub struct Graph {
 
 /// A call no project function answers, and what made the call look like project code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct UnresolvedCall {
     pub function: NodeId,
     /// Callee as written: `self.tactics.heard`, `geometry.clamp`, `helper`.
@@ -43,6 +45,7 @@ pub struct UnresolvedCall {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub enum UnresolvedScope {
     /// `self.name()` on a project class whose hierarchy defines no such method or attribute.
     Own,
@@ -58,6 +61,7 @@ pub enum UnresolvedScope {
 /// writes literals to. All lists are sorted (domains by id, sites by function then line,
 /// columns by table then column).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct States {
     pub domains: Vec<StateDomain>,
     pub sites: Vec<StateSite>,
@@ -69,6 +73,7 @@ pub struct States {
 /// `INSERT ... VALUES (.., 'queued')`): the values written to it and the statements that
 /// compare it against literals.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct StateColumn {
     pub table: String,
     pub column: String,
@@ -79,12 +84,14 @@ pub struct StateColumn {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct ColumnValue {
     pub value: String,
     pub writers: Vec<ColumnSite>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct ColumnSite {
     pub function: NodeId,
     pub line: u32,
@@ -92,6 +99,7 @@ pub struct ColumnSite {
 
 /// One statement testing the column: `WHERE status = 'x'`, `status IN ('a', 'b')`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct ColumnReader {
     pub function: NodeId,
     pub line: u32,
@@ -100,6 +108,7 @@ pub struct ColumnReader {
 
 /// Id: `domain:<path>#<name>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct StateDomain {
     pub id: String,
     pub name: String,
@@ -110,6 +119,7 @@ pub struct StateDomain {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct StateSite {
     pub function: NodeId,
     pub line: u32,
@@ -123,6 +133,7 @@ pub struct StateSite {
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct GraphMeta {
     pub version: u32,
     /// hoshizora version that built the graph; empty for graphs built before it was recorded.
@@ -137,6 +148,7 @@ pub struct GraphMeta {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub enum NodeKind {
     /// A directory-level unit: crate, Python package, npm package, Go package.
     Package,
@@ -156,6 +168,7 @@ pub enum NodeKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct Node {
     pub id: NodeId,
     pub kind: NodeKind,
@@ -175,6 +188,7 @@ pub struct Node {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct FunctionInfo {
     pub signature: String,
     pub params: Vec<Param>,
@@ -203,6 +217,7 @@ pub struct FunctionInfo {
 /// Names the calls on one source line bind, read and mutate. Only lines that await, bind,
 /// mutate or act as a barrier are kept; `uses` only for awaited lines.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct Flow {
     pub line: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -227,6 +242,7 @@ pub struct Flow {
 
 /// Heuristic asymptotic estimate. `basis` says why, so nobody mistakes it for a proof.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct Complexity {
     /// `O(1)`, `O(n)`, `O(n^2)`, `O(n log n)`, `O(2^n)`, `unknown`.
     pub time: String,
@@ -236,6 +252,7 @@ pub struct Complexity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub enum EntrypointKind {
     Main,
     HttpHandler,
@@ -249,6 +266,7 @@ pub enum EntrypointKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub enum EffectKind {
     /// Outgoing network request.
     Network,
@@ -274,6 +292,7 @@ pub enum EffectKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct Effects {
     /// Effects caused by calls written directly in this node.
     pub direct: Vec<Effect>,
@@ -282,6 +301,7 @@ pub struct Effects {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct Effect {
     pub kind: EffectKind,
     /// Table, host, path, topic or command when known.
@@ -297,6 +317,7 @@ pub struct Effect {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub enum EdgeKind {
     Contains,
     Calls,
@@ -318,6 +339,7 @@ pub enum EdgeKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub enum Confidence {
     /// Resolved through an import or a qualified path.
     Exact,
@@ -330,6 +352,7 @@ pub enum Confidence {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct Edge {
     pub from: NodeId,
     pub to: NodeId,

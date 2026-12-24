@@ -9,8 +9,10 @@ import {
   Input,
   Text,
   ThemePicker,
+  Toaster,
 } from "@dorsk/tsumikit";
 import { onMount } from "svelte";
+import AccountMenu from "../account/AccountMenu.svelte";
 import { serverInfo, versionsLabel } from "../chrome";
 import { m } from "../paraglide/messages.js";
 import { usageText } from "./format";
@@ -45,7 +47,10 @@ onMount(() => {
       </span>
       <Text as="p" tone="muted">{m.home_subtitle()}</Text>
     </div>
-    <span class="theme-picker"><ThemePicker box="md" placement="bottom-end" /></span>
+    <span class="theme-picker">
+      <AccountMenu />
+      <ThemePicker box="md" placement="bottom-end" />
+    </span>
   </header>
 
   <section>
@@ -137,6 +142,7 @@ onMount(() => {
     {/each}
   </section>
 </main>
+<Toaster />
 
 {#if question}
   {@const q = question}

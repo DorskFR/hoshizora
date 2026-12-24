@@ -27,6 +27,10 @@ pub fn serve(path: &str) -> Response {
     if let Some(file) = Assets::get(candidate) {
         return file_response(candidate, file.data.into_owned());
     }
+    let page = format!("{path}.html");
+    if let Some(file) = Assets::get(&page) {
+        return file_response(&page, file.data.into_owned());
+    }
     if path
         .rsplit('/')
         .next()

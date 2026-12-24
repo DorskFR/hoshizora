@@ -9,6 +9,7 @@ use crate::graph::{Confidence, NodeId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub enum SpanKind {
     Internal,
     Server,
@@ -18,6 +19,7 @@ pub enum SpanKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct RuntimeSpan {
     pub trace_id: String,
     pub span_id: String,
@@ -44,6 +46,7 @@ impl RuntimeSpan {
 /// How a span was matched to a node, strongest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub enum JoinMethod {
     /// `code.file.path` + `code.line.number` (or the legacy `code.filepath`/`code.lineno`).
     CodeLocation,
@@ -72,6 +75,7 @@ impl JoinMethod {
 
 /// Aggregated runtime figures for one node over the retention window.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct NodeStats {
     pub node: NodeId,
     pub count: u64,
@@ -95,6 +99,7 @@ pub struct NodeStats {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub enum Insight {
     /// High self time per call on a node with high static complexity. `self_p95_nanos` is
     /// `None` until runtime spans cover the node.
@@ -156,6 +161,7 @@ pub enum Insight {
 /// One event on the live stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub enum LiveEvent {
     Span { span: RuntimeSpan },
     Stats { stats: Vec<NodeStats> },

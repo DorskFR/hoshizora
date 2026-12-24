@@ -30,6 +30,7 @@ export default defineConfig(() => {
       port: 5173,
       proxy: {
         "/api": api,
+        "/auth": api,
         "/v1": api,
         "/version": api,
         "/healthz": api,

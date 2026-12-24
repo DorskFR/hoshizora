@@ -17,16 +17,21 @@ use crate::{assets, graph, projects, runtime};
 
 /// Settings the viewer reads from `GET /api/config`.
 #[derive(Debug, Clone, Default, serde::Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct UiConfig {
     pub feedback_endpoint: Option<String>,
 }
 
 #[cfg(test)]
 pub fn router<Q: GraphQueries + 'static>(state: Arc<AppState<Q>>) -> Router {
-    router_with(state, UiConfig::default())
+    router_with(state, UiConfig::default(), kagi_owner::off())
 }
 
-pub fn router_with<Q: GraphQueries + 'static>(state: Arc<AppState<Q>>, ui: UiConfig) -> Router {
+pub fn router_with<Q: GraphQueries + 'static>(
+    state: Arc<AppState<Q>>,
+    ui: UiConfig,
+    passkeys: Router<Arc<AppState<Q>>>,
+) -> Router {
     let project_routes = |prefix: &str| {
         graph::router::routes::<Q>(prefix).merge(runtime::router::routes::<Q>(prefix))
     };
@@ -40,6 +45,7 @@ pub fn router_with<Q: GraphQueries + 'static>(state: Arc<AppState<Q>>, ui: UiCon
         .route("/version", get(version))
         .route("/api/config", get(move || async move { Json(ui) }))
         .merge(runtime::router::stream_routes::<Q>())
+        .merge(passkeys)
         .fallback(static_assets)
         .layer(middleware::from_fn(refuse_cross_site_writes))
         .merge(runtime::router::otlp_routes::<Q>())

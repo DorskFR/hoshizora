@@ -36,7 +36,8 @@ story is condensed in the browser from `/api/flow` and marked approximate.
 | Path | Role |
 | --- | --- |
 | `src/routes/+page.svelte` | the page: starts `src/main.ts` in `#app` |
-| `src/types.ts` | TypeScript mirror of `crates/hoshizora-model` |
+| `src/wire.ts` | API types generated from the Rust structs; regenerate with `HOSHIZORA_UPDATE_WIRE=1 cargo test -p hoshizora viewer_types` |
+| `src/types.ts` | what the viewer imports: `wire.ts` under the viewer's names, plus lists of kinds |
 | `src/api.ts` | `Backend` and `ProjectsApi` interfaces, HTTP clients, mock switch |
 | `src/router.ts` | hash routes and the per-project API prefix |
 | `src/mock/backend.ts` | fixture-backed backend (flow/impact computed client-side) |

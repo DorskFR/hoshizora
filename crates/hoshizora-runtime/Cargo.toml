@@ -15,6 +15,10 @@ opentelemetry-proto = { version = "0.33.1", default-features = false, features =
 prost = "0.14.4"
 flate2 = "1.1.10"
 hdrhistogram = { version = "7.6.0", default-features = false }
+ts-rs = { workspace = true, optional = true }
+
+[features]
+ts = ["dep:ts-rs", "hoshizora-model/ts"]
 
 [lints]
 workspace = true
