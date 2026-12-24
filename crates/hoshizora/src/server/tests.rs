@@ -537,6 +537,7 @@ async fn health_version_and_ui_config() {
         UiConfig {
             feedback_endpoint: Some("https://feedback.example.com".into()),
         },
+        kagi_owner::off(),
     );
     let (_, body) = get_json(&configured, "/api/config").await;
     assert_eq!(body["feedback_endpoint"], "https://feedback.example.com");
@@ -1880,4 +1881,30 @@ async fn purges_clones_keeps_graphs_and_reindex_restores_them() {
         ProjectStatus::Ready
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn passkeys_sit_beside_the_open_map() {
+    let url = "https://map.example".parse().unwrap();
+    let owner =
+        kagi_owner::Owner::new("hoshizora", &url, kagi_owner::MemoryStore::default()).unwrap();
+    let state = app_state();
+    let app = router_with(Arc::clone(&state), UiConfig::default(), owner.router());
+    let get = |uri: &str| {
+        let req = Request::get(uri).body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req);
+        async move { res.await.unwrap() }
+    };
+    let status = get("/auth/passkey").await;
+    assert_eq!(status.status(), StatusCode::OK);
+    let body = status.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["signedIn"], false);
+    assert_eq!(get("/api/projects").await.status(), StatusCode::OK);
+    let otlp = otlp_router(state);
+    let req = Request::get("/auth/passkey").body(Body::empty()).unwrap();
+    assert_eq!(
+        otlp.oneshot(req).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
 }

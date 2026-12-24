@@ -124,6 +124,7 @@ Common `hoshizora serve` options (full list: `hoshizora serve --help`):
 | `--data-dir` | | `.hoshizora` | Project list, clones and graphs |
 | `--project` | `HOSHIZORA_PROJECTS` | | `[name=]<url>[@ref]` or a path to register at start |
 | `--refresh-interval` | `HOSHIZORA_REFRESH_INTERVAL` | `15` | Minutes between remote checks for auto-refresh projects |
+| `--public-url` | `HOSHIZORA_PUBLIC_URL` | | Where it is opened in a browser. Turns on passkey sign-in; `hoshizora passkey link` adds the first one. It guards nothing by itself yet: keep the server behind a proxy that does |
 | | `HOSHIZORA_GIT_TOKEN` | | Token used to clone private GitHub repositories |
 
 HTTP API: [docs/api.md](docs/api.md). Design and extending (languages, packs, routes):

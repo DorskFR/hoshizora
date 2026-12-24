@@ -4,6 +4,7 @@ mod error;
 mod git;
 mod graph;
 mod http;
+mod passkeys;
 mod projects;
 mod runtime;
 mod server;
@@ -119,8 +120,23 @@ enum Command {
         /// Base URL of the hmm feedback server; the viewer's feedback panel is off when unset.
         #[arg(long, env = "HOSHIZORA_FEEDBACK_ENDPOINT")]
         feedback_endpoint: Option<String>,
+        /// Where hoshizora is opened in a browser, such as `https://hoshizora.example`. Turns
+        /// passkey sign-in on.
+        #[arg(long, env = "HOSHIZORA_PUBLIC_URL")]
+        public_url: Option<String>,
         #[command(flatten)]
         limits: Limits,
+    },
+    /// Manage the passkeys that sign in to a server with this data directory.
+    Passkey {
+        /// The server's `--data-dir`.
+        #[arg(long, default_value = DEFAULT_DATA_DIR, env = "HOSHIZORA_DATA_DIR")]
+        data_dir: PathBuf,
+        /// The server's address, for the link.
+        #[arg(long, env = "HOSHIZORA_PUBLIC_URL")]
+        public_url: Option<String>,
+        #[command(subcommand)]
+        command: passkeys::PasskeyCommand,
     },
     /// Compare two revisions (source trees or graph files) and print JSON.
     Diff {
@@ -241,6 +257,7 @@ fn main() -> anyhow::Result<()> {
             packs,
             refresh_interval,
             feedback_endpoint,
+            public_url,
             limits,
         } => tokio::runtime::Runtime::new()?.block_on(cmd_serve(ServeArgs {
             graph,
@@ -255,8 +272,14 @@ fn main() -> anyhow::Result<()> {
             packs,
             refresh_interval,
             feedback_endpoint,
+            public_url,
             limits,
         })),
+        Command::Passkey {
+            data_dir,
+            public_url,
+            command,
+        } => passkeys::run(command, public_url.as_deref(), &data_dir),
         Command::Diff {
             base,
             head,
@@ -465,6 +488,7 @@ struct ServeArgs {
     packs: Option<PathBuf>,
     refresh_interval: u64,
     feedback_endpoint: Option<String>,
+    public_url: Option<String>,
     limits: Limits,
 }
 
@@ -538,7 +562,8 @@ async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
             .clone()
             .filter(|e| !e.trim().is_empty()),
     };
-    let app = server::router_with(Arc::clone(&state), ui);
+    let passkeys = passkeys::routes(args.public_url.as_deref(), &args.data_dir);
+    let app = server::router_with(Arc::clone(&state), ui, passkeys);
 
     let main_addr = SocketAddr::from((args.host, args.port));
     let main = tokio::net::TcpListener::bind(main_addr)

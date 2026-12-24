@@ -3,11 +3,11 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.15.1"
+version = "0.16.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/DorskFR/hoshizora"
-rust-version = "1.90"
+rust-version = "1.94"
 
 [workspace.dependencies]
 hoshizora-model = { path = "crates/hoshizora-model" }
