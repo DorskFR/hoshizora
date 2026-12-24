@@ -33,6 +33,9 @@ import Toolbar from "./toolbar/Toolbar.svelte";
 import { ToolbarModel } from "./toolbar/toolbar.svelte";
 import type { Edge, Insight, LiveEvent, NodeStats, Project, Story, TraceSummary } from "./types";
 
+/** The stream names only the functions that were called, so quiet ones are asked for. */
+const STATS_REFRESH_MS = 15_000;
+
 interface Mounted {
   applyRoute(r: Route): void;
 }
@@ -163,6 +166,7 @@ async function mountProject(
 
   const tracker = new SpanTracker();
   let stopStream: (() => void) | null = null;
+  let statsTimer: number | undefined;
   let replayTimers: number[] = [];
 
   const ticker = new TickerModel();
@@ -431,18 +435,24 @@ async function mountProject(
     applyHeat();
   }
 
+  function refreshStats(): void {
+    store
+      .loadStats()
+      .then(applyHeat)
+      .catch(() => undefined);
+  }
+
   function setRuntime(on: boolean): void {
     store.runtimeOn = on;
     ticker.on = on;
+    clearInterval(statsTimer);
     store.emit("runtime", undefined);
     if (on) {
       stopStream = backend.stream(onLive, (open) => {
         bar.connected = open;
       });
-      backend
-        .runtimeStats()
-        .then(applyStats)
-        .catch(() => undefined);
+      refreshStats();
+      statsTimer = window.setInterval(refreshStats, STATS_REFRESH_MS);
       store.status(m.main_live_listening());
     } else {
       stopStream?.();
@@ -453,11 +463,7 @@ async function mountProject(
 
   function setHeat(metric: HeatMetric): void {
     store.heat = metric;
-    if (metric !== "off" && store.stats.size === 0)
-      backend
-        .runtimeStats()
-        .then(applyStats)
-        .catch(() => undefined);
+    if (metric !== "off") refreshStats();
     applyHeat();
   }
 

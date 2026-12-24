@@ -207,7 +207,7 @@ async function copyQuery(id: string) {
                       </tr>
                     </thead>
                     <tbody>
-                      {#each f.params as p (p.name)}
+                      {#each f.params as p, i (i)}
                         <tr>
                           <td><code>{p.name}</code></td>
                           <td><code>{p.ty ?? "—"}</code></td>

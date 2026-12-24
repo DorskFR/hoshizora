@@ -28,15 +28,11 @@ export class NodeModel {
   constructor(private readonly store: Store) {
     store.on("selection", (id) => void this.load(id));
     store.on("stats", () => {
-      if (this.detail) this.stats = this.statsOf(this.detail);
+      if (this.detail) this.stats = this.store.stats.get(this.detail.node.id) ?? null;
     });
     store.on("view", () => {
       if (this.container) this.container = this.containerOf(this.container.node);
     });
-  }
-
-  private statsOf(d: NodeDetail): NodeStats | null {
-    return this.store.stats.get(d.node.id) ?? d.stats ?? null;
   }
 
   private containerOf(node: GraphNode): Container {
@@ -69,7 +65,9 @@ export class NodeModel {
     try {
       const detail = await this.store.backend.node(id);
       if (token !== this.token) return;
-      this.stats = this.statsOf(detail);
+      this.stats = detail.stats ?? null;
+      if (detail.stats) this.store.stats.set(id, detail.stats);
+      else this.store.stats.delete(id);
       this.code = dedent(detail.source?.text ?? "");
       this.detail = detail;
       void this.highlight(detail, token);

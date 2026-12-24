@@ -73,6 +73,14 @@ export class Store {
     this.emit("selection", id);
   }
 
+  /** Fetches the figures of every node in place of all those held. */
+  async loadStats(): Promise<void> {
+    const stats = await this.backend.runtimeStats();
+    this.stats.clear();
+    for (const s of stats) this.stats.set(s.node, s);
+    this.emit("stats", undefined);
+  }
+
   setMode(mode: Mode): void {
     this.mode = mode;
     if (mode !== "flow") this.flow = null;

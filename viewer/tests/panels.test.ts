@@ -6,7 +6,15 @@ import { InsightsModel, traceRow } from "../src/panels/lists.svelte";
 import { NodeModel } from "../src/panels/node.svelte";
 import { agentQuery, editorHref, listedEdges } from "../src/panels/node-view";
 import { Store } from "../src/state";
-import type { Edge, Graph, GraphNode, Insight, NodeDetail, TraceSummary } from "../src/types";
+import type {
+  Edge,
+  Graph,
+  GraphNode,
+  Insight,
+  NodeDetail,
+  NodeStats,
+  TraceSummary,
+} from "../src/types";
 
 function node(id: string, extra: Partial<GraphNode> = {}): GraphNode {
   return {
@@ -52,6 +60,42 @@ describe("node panel", () => {
     expect(model.loading).toBe(false);
     s.select(null);
     expect(model.empty).toBe(true);
+  });
+
+  const calls = (id: string, count: number) => ({ node: id, count }) as NodeStats;
+
+  it("shows the figures just fetched, not those a heat metric left behind", async () => {
+    let fresh: NodeStats | null = calls("a", 9);
+    const s = store([node("a")], {
+      node: async (id) =>
+        ({ node: node(id), source: null, incoming: [], outgoing: [], stats: fresh }) as NodeDetail,
+    });
+    const model = new NodeModel(s);
+    s.stats.set("a", calls("a", 1));
+    s.select("a");
+    await new Promise((r) => setTimeout(r));
+    expect(model.stats?.count).toBe(9);
+    expect(s.stats.get("a")?.count).toBe(9);
+    s.stats.set("a", calls("a", 10));
+    s.emit("stats", undefined);
+    expect(model.stats?.count).toBe(10);
+    fresh = null;
+    s.select("a");
+    await new Promise((r) => setTimeout(r));
+    expect([model.stats, s.stats.has("a")]).toEqual([null, false]);
+  });
+
+  it("replaces all figures, so a function that went quiet does not keep its last ones", async () => {
+    const answers = [[calls("a", 1), calls("b", 1)], [calls("b", 2)]];
+    const s = store([node("a"), node("b")], {
+      runtimeStats: async () => answers.shift() ?? [],
+    });
+    let told = 0;
+    s.on("stats", () => told++);
+    await s.loadStats();
+    await s.loadStats();
+    expect([...s.stats.values()]).toEqual([calls("b", 2)]);
+    expect(told).toBe(2);
   });
 
   it("shows the error of a failed load", async () => {

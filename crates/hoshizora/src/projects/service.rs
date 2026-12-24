@@ -21,8 +21,8 @@ use hoshizora_runtime::RuntimeConfig;
 use tokio::sync::watch;
 
 use super::data::{
-    ProjectSpec, Refresh, busy, compare_versions, initial_status, parse_version, path_slug,
-    transient_failure, version_tags,
+    ProjectSpec, Refresh, busy, compare_versions, followed_ref, initial_status, parse_version,
+    path_slug, transient_failure, version_tags, version_unfollowed,
 };
 use super::resource;
 use crate::disk::{LimitExceeded, dir_size, disk_space};
@@ -93,6 +93,9 @@ pub struct AppState<Q: GraphQueries> {
     refresh_slot: tokio::sync::Mutex<()>,
     /// Projects with a queued check for a new version that has not started yet.
     version_checks: Mutex<HashSet<String>>,
+    /// Projects a check found busy, checked again when their job ends, and those whose check
+    /// failed, checked again with the next periodic one.
+    recheck: Mutex<HashSet<String>>,
     save_queued: AtomicBool,
     /// Projects whose spans are being dropped because they are not ready.
     dropping: Mutex<HashSet<String>>,
@@ -157,6 +160,7 @@ impl<Q: GraphQueries> AppState<Q> {
             index_slot: tokio::sync::Mutex::new(()),
             refresh_slot: tokio::sync::Mutex::new(()),
             version_checks: Mutex::new(HashSet::new()),
+            recheck: Mutex::new(HashSet::new()),
             save_queued: AtomicBool::new(false),
             dropping: Mutex::new(HashSet::new()),
             clock,
@@ -285,13 +289,23 @@ impl<Q: GraphQueries> AppState<Q> {
     }
 
     /// Reads `projects.json`; projects with a graph on disk are loaded, the rest are rebuilt in
-    /// the background. An unparsable file is moved aside and nothing is restored. Returns the
-    /// number of restored projects.
+    /// the background, as is one whose last rebuild did not end or built another ref; one that did
+    /// not end twice in a row is left failed on its old graph, as it may be what stops the
+    /// process. A version seen but not followed yet is looked up again. No rebuild
+    /// starts, and so nothing is saved, before every project is registered. An unparsable file is
+    /// moved aside and nothing is restored. Returns the number of restored projects.
     pub fn restore(self: &Arc<Self>) -> anyhow::Result<usize> {
         let projects = resource::read_registry(&self.data_dir, self.clock.now_unix_secs())?;
         let count = projects.len();
+        let mut outdated = Vec::new();
+        let mut missing = Vec::new();
+        let mut unfollowed = Vec::new();
         for mut project in projects {
             let graph_path = self.graph_path(&project.id);
+            let cut_off = resource::cut_off_path(&self.data_dir, &project.id);
+            if version_unfollowed(&project) {
+                unfollowed.push(project.id.clone());
+            }
             let root = self.root_of(&project);
             let root_required = matches!(project.source, ProjectSource::Path { .. });
             let loaded = (graph_path.exists() && (!root_required || root.exists()))
@@ -299,9 +313,29 @@ impl<Q: GraphQueries> AppState<Q> {
                 .flatten();
             match loaded {
                 Some(graph) => {
-                    let stale = graph.meta.indexer != hoshizora_core::INDEXER_VERSION;
-                    project.status = ProjectStatus::Ready;
-                    project.error = None;
+                    let again = busy(project.status) && cut_off.exists();
+                    let reason = if again {
+                        project.status = ProjectStatus::Failed;
+                        project.error = Some("the rebuild was cut off twice".into());
+                        None
+                    } else if graph.meta.indexer != hoshizora_core::INDEXER_VERSION {
+                        Some("graph built by another hoshizora version")
+                    } else if busy(project.status) {
+                        if let Err(e) = std::fs::write(&cut_off, "") {
+                            tracing::warn!(error = %e, "writing {}", cut_off.display());
+                        }
+                        Some("the last rebuild did not end")
+                    } else if followed_ref(&project)
+                        .is_some_and(|r| project.indexed_ref.as_deref().is_some_and(|i| i != r))
+                    {
+                        Some("graph built from another ref")
+                    } else {
+                        None
+                    };
+                    if reason.is_some() || project.status != ProjectStatus::Failed {
+                        project.status = ProjectStatus::Ready;
+                        project.error = None;
+                    }
                     let state = ProjectState::new(
                         Q::from_graph(graph),
                         root,
@@ -309,30 +343,34 @@ impl<Q: GraphQueries> AppState<Q> {
                         Arc::clone(&self.clock),
                     );
                     fill_counts(&mut project, &state, self.clock.as_ref());
-                    let id = project.id.clone();
+                    if let Some(reason) = reason {
+                        outdated.push((project.id.clone(), reason));
+                    }
                     self.write().push(ProjectEntry {
                         project,
                         state: Some(state),
                     });
-                    if stale {
-                        tracing::info!(
-                            project = id,
-                            "graph built by another hoshizora version, reindexing"
-                        );
-                        let _ = self.reindex(&id);
-                    }
                 }
                 None => {
-                    let id = project.id.clone();
+                    missing.push(project.id.clone());
                     project.status = initial_status(&project.source);
                     project.error = None;
                     self.write().push(ProjectEntry {
                         project,
                         state: None,
                     });
-                    self.spawn_job(id);
                 }
             }
+        }
+        for (id, reason) in outdated {
+            tracing::info!(project = id, reason, "reindexing");
+            let _ = self.reindex(&id);
+        }
+        for id in missing {
+            self.spawn_job(id);
+        }
+        for id in unfollowed {
+            self.queue_version_check(&id);
         }
         Ok(count)
     }
@@ -442,7 +480,10 @@ impl<Q: GraphQueries> AppState<Q> {
             }
             if ref_changed {
                 tracing::info!(project = existing.id, "declared ref changed, reindexing");
-                return Ok(self.reindex(&existing.id).unwrap_or(existing));
+                return Ok(self.reindex(&existing.id).unwrap_or_else(|_| {
+                    self.queue_version_check(&existing.id);
+                    existing
+                }));
             }
             return Ok(existing);
         }
@@ -589,6 +630,7 @@ impl<Q: GraphQueries> AppState<Q> {
                 .remove(&id);
             if let Err(e) = state.check_remote(&id).await {
                 tracing::warn!(project = id, error = %e, "checking remote for new version");
+                state.note_recheck(&id);
             }
             drop(slot);
         });
@@ -659,7 +701,7 @@ impl<Q: GraphQueries> AppState<Q> {
 
     /// [`Self::refresh_project`] for a caller holding `refresh_slot`.
     async fn check_remote(self: &Arc<Self>, id: &str) -> anyhow::Result<Refresh> {
-        let project = self.get(id).context("project was removed")?;
+        let project = self.idle(id).context("project was removed")?;
         let ProjectSource::Git {
             url,
             r#ref: declared,
@@ -689,8 +731,9 @@ impl<Q: GraphQueries> AppState<Q> {
                         continue;
                     };
                     tracing::info!(project = id, tag, version, "following deployed version");
-                    self.set_tracked_ref(id, Some(tag.clone()));
-                    if project.commit.as_deref() == Some(commit.as_str()) {
+                    let built = project.commit.as_deref() == Some(commit.as_str());
+                    self.set_tracked_ref(id, tag, built);
+                    if built {
                         return Ok(Refresh::Unchanged);
                     }
                     self.reindex(id)
@@ -699,11 +742,7 @@ impl<Q: GraphQueries> AppState<Q> {
                 }
             }
         }
-        let tracked = project
-            .tracked_ref
-            .as_deref()
-            .or(declared.as_deref())
-            .unwrap_or("HEAD");
+        let tracked = followed_ref(&project).unwrap_or("HEAD");
         let commit = self
             .remote
             .ls_remote(&self.git, url, tracked)
@@ -723,17 +762,54 @@ impl<Q: GraphQueries> AppState<Q> {
         Ok(Refresh::Reindexing)
     }
 
+    /// The project; one that is busy is also noted for a check when its job ends. The note
+    /// comes before the look at the status, which the job sets before it looks for the note.
+    fn idle(&self, id: &str) -> Option<Project> {
+        self.note_recheck(id);
+        let project = self.get(id);
+        if !project.as_ref().is_some_and(|p| busy(p.status)) {
+            self.take_recheck(id);
+        }
+        project
+    }
+
+    fn note_recheck(&self, id: &str) {
+        self.recheck
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string());
+    }
+
+    fn take_recheck(&self, id: &str) -> bool {
+        self.recheck
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+    }
+
     pub async fn refresh_all(self: &Arc<Self>) {
+        let rechecks = self
+            .recheck
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let ids: Vec<String> = self
             .read()
             .iter()
             .filter(|e| matches!(e.project.source, ProjectSource::Git { .. }))
-            .filter(|e| e.project.auto_refresh || transient_failure(&e.project))
+            .filter(|e| {
+                e.project.auto_refresh
+                    || transient_failure(&e.project)
+                    || rechecks.contains(&e.project.id)
+            })
             .map(|e| e.project.id.clone())
             .collect();
         for id in ids {
             if let Err(e) = self.refresh_project(&id).await {
                 tracing::warn!(project = id, error = %e, "checking remote");
+                if rechecks.contains(&id) {
+                    self.note_recheck(&id);
+                }
             }
         }
     }
@@ -771,9 +847,13 @@ impl<Q: GraphQueries> AppState<Q> {
         Ok(project)
     }
 
-    fn set_tracked_ref(&self, id: &str, r#ref: Option<String>) {
+    /// Follows `ref` from now on; `built` when the graph already is of its commit.
+    fn set_tracked_ref(&self, id: &str, r#ref: &str, built: bool) {
         if let Some(entry) = self.write().iter_mut().find(|e| e.project.id == id) {
-            entry.project.tracked_ref = r#ref;
+            entry.project.tracked_ref = Some(r#ref.to_string());
+            if built {
+                entry.project.indexed_ref = Some(r#ref.to_string());
+            }
         }
         self.persist();
     }
@@ -924,6 +1004,10 @@ impl<Q: GraphQueries> AppState<Q> {
                     tracing::warn!(project = id, error = %e, "project failed");
                     state.set_status(&id, ProjectStatus::Failed, Some(e.to_string()));
                 }
+            }
+            let _ = std::fs::remove_file(resource::cut_off_path(&state.data_dir, &id));
+            if state.take_recheck(&id) {
+                state.queue_version_check(&id);
             }
         });
     }
