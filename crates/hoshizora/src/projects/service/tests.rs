@@ -587,6 +587,123 @@ async fn seen_version_moves_an_unpinned_project_to_its_tag() {
     let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 
+/// A second start on the data of `state`, whose clones wait for the caller to let them go.
+fn restarted(
+    state: &AppState<crate::graph::GraphIndex>,
+) -> Arc<AppState<crate::graph::GraphIndex>> {
+    AppState::with_remote(
+        state.data_dir.clone(),
+        in_process(|_| Ok(Graph::default())),
+        RuntimeConfig::default(),
+        GitOptions::default(),
+        FakeRemote::new(&[]),
+        fake_clock(),
+    )
+}
+
+fn set_indexer(state: &AppState<crate::graph::GraphIndex>, id: &str, indexer: &str) {
+    let mut graph = Graph::default();
+    graph.meta.indexer = indexer.into();
+    hoshizora_core::save(&graph, &state.graph_path(id)).unwrap();
+}
+
+#[tokio::test]
+async fn a_restore_with_rebuilds_keeps_every_project_in_the_file() {
+    let state = fake_state(FakeRemote::new(&[]));
+    let old = ready_git(&state, "file:///nowhere/r/old", None, "abc");
+    let current = ready_git(&state, "file:///nowhere/r/current", None, "abc");
+    set_indexer(&state, &old.id, "0.0.0");
+    set_indexer(&state, &current.id, hoshizora_core::INDEXER_VERSION);
+
+    let next = restarted(&state);
+    let cloning = next.clone_slot.lock().await;
+    assert_eq!(next.restore().unwrap(), 2);
+    assert_eq!(next.get(&old.id).unwrap().status, ProjectStatus::Cloning);
+    assert_eq!(
+        saved_projects(&next).len(),
+        2,
+        "a stop now loses no project"
+    );
+    drop(cloning);
+    settle(&next).await;
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn a_rebuild_cut_off_by_a_stop_is_done_after_the_start() {
+    let state = fake_state(FakeRemote::new(&[]));
+    let mut ids = Vec::new();
+    for (name, status, tracked, indexed) in [
+        ("done", ProjectStatus::Ready, Some("v2"), Some("v2")),
+        ("unknown", ProjectStatus::Ready, None, None),
+        ("cloning", ProjectStatus::Cloning, None, None),
+        ("indexing", ProjectStatus::Indexing, None, None),
+        ("moved", ProjectStatus::Ready, Some("v2"), Some("v1")),
+    ] {
+        let p = ready_git(&state, &format!("file:///nowhere/c/{name}"), None, "abc");
+        set_indexer(&state, &p.id, hoshizora_core::INDEXER_VERSION);
+        let mut projects = state.write();
+        let project = &mut projects.last_mut().unwrap().project;
+        project.status = status;
+        project.tracked_ref = tracked.map(Into::into);
+        project.indexed_ref = indexed.map(Into::into);
+        ids.push(p.id);
+    }
+    state.persist();
+
+    let next = restarted(&state);
+    let cloning = next.clone_slot.lock().await;
+    next.restore().unwrap();
+    let rebuilt: Vec<bool> = next.list().iter().map(|p| busy(p.status)).collect();
+    assert_eq!(rebuilt, [false, false, true, true, true], "{ids:?}");
+    drop(cloning);
+    settle(&next).await;
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn a_version_seen_during_a_rebuild_is_followed_after_it() {
+    let remote = FakeRemote::new(&[("HEAD", "abc"), ("v1.2.0", "t1")]);
+    let state = fake_state(Arc::clone(&remote));
+    let p = ready_git(&state, "file:///nowhere/w/version", None, "abc");
+    let cloning = state.clone_slot.lock().await;
+    state.reindex(&p.id).unwrap();
+    state.note_version(&p.id, "1.2.0");
+    tokio::task::yield_now().await;
+    drop(state.refresh_slot.lock().await);
+    assert_eq!(remote.calls(), 0, "busy: nothing is asked yet");
+    drop(cloning);
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        state.wait_until(|list| list[0].tracked_ref.as_deref() == Some("v1.2.0")),
+    )
+    .await
+    .expect("the version was forgotten");
+    settle(&state).await;
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn a_ref_declared_during_a_rebuild_is_checked_after_it() {
+    let remote = FakeRemote::new(&[("v9", "t9")]);
+    let state = fake_state(Arc::clone(&remote));
+    let url = "file:///nowhere/w/ref";
+    let p = ready_git(&state, url, None, "abc");
+    let cloning = state.clone_slot.lock().await;
+    state.reindex(&p.id).unwrap();
+    state.register(git_spec(url, Some("v9"), None)).unwrap();
+    drop(cloning);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while remote.calls() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the new ref was never compared with the indexed commit");
+    settle(&state).await;
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
 /// Another task renames the project and saves, at once if the save slot is free, else later.
 fn rename_and_save(
     state: &AppState<crate::graph::GraphIndex>,

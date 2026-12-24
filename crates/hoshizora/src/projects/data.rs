@@ -104,6 +104,20 @@ pub fn transient_failure(project: &Project) -> bool {
         && project.error.as_deref().is_some_and(git::is_transient)
 }
 
+/// The ref a git project is built from.
+pub fn followed_ref(project: &Project) -> Option<&str> {
+    match &project.source {
+        ProjectSource::Git { r#ref, .. } => Some(
+            project
+                .tracked_ref
+                .as_deref()
+                .or(r#ref.as_deref())
+                .unwrap_or("HEAD"),
+        ),
+        ProjectSource::Path { .. } => None,
+    }
+}
+
 pub fn busy(status: ProjectStatus) -> bool {
     matches!(status, ProjectStatus::Cloning | ProjectStatus::Indexing)
 }

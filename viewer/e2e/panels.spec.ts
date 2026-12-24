@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import type { Store } from "../src/state";
 
 const SUBMIT = encodeURIComponent(
   "fn:webui/src/lib/components/organisms/spawn/SpawnForm.svelte#SpawnForm.submit",
@@ -38,4 +39,19 @@ test("a section stays as it was left on the next node", async ({ page }) => {
     "aria-expanded",
     "true",
   );
+});
+
+test("a function with two parameters of the same name is shown", async ({ page }) => {
+  await page.goto("?mock#/p/dorskfr-cctui");
+  await page.waitForFunction(() => "hoshizora" in window);
+  await page.evaluate((id) => {
+    const { store } = (window as unknown as { hoshizora: { store: Store } }).hoshizora;
+    const f = store.index.node(id)?.function;
+    if (!f) throw new Error("no such function");
+    f.params = ["cli", "_", "_"].map((name) => ({ name, ty: null, default: null }));
+    store.select(id);
+  }, decodeURIComponent(SUBMIT));
+  const panel = page.getByRole("region", { name: "Node details" });
+  await panel.getByRole("button", { name: /^Signature/ }).click();
+  await expect(panel.locator("table tbody tr")).toHaveCount(3);
 });
