@@ -3,6 +3,7 @@ import "@dorsk/hmm/scoped.css";
 import { init as initFeedback } from "@dorsk/hmm";
 import { isMockMode } from "./api";
 import { m } from "./paraglide/messages.js";
+import type { UiConfig } from "./types";
 
 export const UI_VERSION = __UI_VERSION__;
 export const PROJECT_KEY = "hoshizora";
@@ -27,13 +28,12 @@ let info: Promise<ServerInfo> | null = null;
 export function serverInfo(): Promise<ServerInfo> {
   info ??= isMockMode()
     ? Promise.resolve({ version: null, feedbackEndpoint: null })
-    : Promise.all([
-        json<{ version: string }>("./version"),
-        json<{ feedback_endpoint: string | null }>("./api/config"),
-      ]).then(([v, c]) => ({
-        version: v?.version ?? null,
-        feedbackEndpoint: c?.feedback_endpoint?.trim() || null,
-      }));
+    : Promise.all([json<{ version: string }>("./version"), json<UiConfig>("./api/config")]).then(
+        ([v, c]) => ({
+          version: v?.version ?? null,
+          feedbackEndpoint: c?.feedback_endpoint?.trim() || null,
+        }),
+      );
   return info;
 }
 

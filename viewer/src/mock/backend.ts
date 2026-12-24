@@ -213,6 +213,13 @@ interface MockProject {
 
 const STAGE_MS = 1800;
 
+const UNTRACKED = {
+  tracked_ref: null,
+  indexed_ref: null,
+  seen_version: null,
+  auto_refresh: false,
+} satisfies Partial<Project>;
+
 /** In-memory projects; added repositories walk through cloning → indexing → ready on a timer. */
 export class MockProjects implements ProjectsApi {
   private readonly projects = new Map<string, MockProject>();
@@ -230,6 +237,7 @@ export class MockProjects implements ProjectsApi {
         nodes: cctuiGraph.nodes.length,
         edges: cctuiGraph.edges.length,
         services: ["cctui-server", "cctui-daemon"],
+        ...UNTRACKED,
       },
       DATASETS.cctui,
     );
@@ -245,6 +253,7 @@ export class MockProjects implements ProjectsApi {
         nodes: demoGraph.nodes.length,
         edges: demoGraph.edges.length,
         services: ["api", "worker"],
+        ...UNTRACKED,
       },
       DATASETS.shop,
     );
@@ -293,6 +302,7 @@ export class MockProjects implements ProjectsApi {
       nodes: 0,
       edges: 0,
       services: body.services ?? [],
+      ...UNTRACKED,
     };
     this.put(project, DATASETS.shop);
     this.advance(project);
@@ -335,7 +345,7 @@ export class MockProjects implements ProjectsApi {
   async update(id: string, body: UpdateProject) {
     const p = this.projects.get(id);
     if (!p) throw new Error(`unknown project ${id}`);
-    if (body.auto_refresh !== undefined) {
+    if (body.auto_refresh != null) {
       if (body.auto_refresh && p.project.source.kind !== "git")
         throw new Error("a path project has no remote to refresh from");
       p.project.auto_refresh = body.auto_refresh;

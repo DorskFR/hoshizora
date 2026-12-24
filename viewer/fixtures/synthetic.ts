@@ -129,6 +129,7 @@ export function syntheticGraph(opts: SyntheticOptions): Graph {
       complexity: { time: "O(n)", space: "O(1)", basis: ["synthetic"] },
       fan_in: 0,
       fan_out: edgesPer,
+      flows: [],
     };
     nodes.push(n);
     edges.push(plain(fid, id, "contains"));
@@ -170,6 +171,7 @@ export function syntheticGraph(opts: SyntheticOptions): Graph {
   return {
     meta: {
       version: 1,
+      indexer: "mock",
       root: "/synthetic",
       generated_at: new Date(0).toISOString(),
       languages: LANGS,
@@ -178,6 +180,7 @@ export function syntheticGraph(opts: SyntheticOptions): Graph {
     },
     nodes,
     edges,
+    states: { domains: [], sites: [], columns: [] },
   };
 }
 

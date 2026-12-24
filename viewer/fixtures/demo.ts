@@ -91,6 +91,7 @@ export function fn(o: FnOpts): GraphNode {
       },
       fan_in: o.fanIn ?? 0,
       fan_out: o.fanOut ?? 0,
+      flows: [],
     },
     effects: { direct, transitive },
     entrypoint: o.entrypoint ?? null,
@@ -707,6 +708,7 @@ const edges: Edge[] = [
 export const demoGraph: Graph = {
   meta: {
     version: 1,
+    indexer: "mock",
     root: ROOT,
     generated_at: "2026-10-31T09:00:00Z",
     languages: ["typescript", "rust", "python"],
@@ -715,6 +717,7 @@ export const demoGraph: Graph = {
   },
   nodes,
   edges,
+  states: { domains: [], sites: [], columns: [] },
 };
 
 export const demoSources: Record<string, string> = {

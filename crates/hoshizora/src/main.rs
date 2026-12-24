@@ -7,6 +7,8 @@ mod http;
 mod projects;
 mod runtime;
 mod server;
+#[cfg(test)]
+mod wire;
 
 use std::io::IsTerminal;
 use std::net::SocketAddr;

@@ -6,6 +6,7 @@ use hoshizora_model::{NodeId, RuntimeSpan, SpanKind};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct Trace {
     pub trace_id: String,
     /// Name of the root span (the span without a known parent that started first).

@@ -17,6 +17,7 @@ use crate::{assets, graph, projects, runtime};
 
 /// Settings the viewer reads from `GET /api/config`.
 #[derive(Debug, Clone, Default, serde::Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export_to = "wire.ts"))]
 pub struct UiConfig {
     pub feedback_endpoint: Option<String>,
 }
