@@ -118,6 +118,16 @@ pub fn followed_ref(project: &Project) -> Option<&str> {
     }
 }
 
+/// Whether the project follows deployed versions but not yet the one seen last.
+pub fn version_unfollowed(project: &Project) -> bool {
+    matches!(project.source, ProjectSource::Git { r#ref: None, .. })
+        && project.seen_version.as_deref().is_some_and(|version| {
+            !version_tags(version)
+                .iter()
+                .any(|tag| project.tracked_ref.as_deref() == Some(tag))
+        })
+}
+
 pub fn busy(status: ProjectStatus) -> bool {
     matches!(status, ProjectStatus::Cloning | ProjectStatus::Indexing)
 }

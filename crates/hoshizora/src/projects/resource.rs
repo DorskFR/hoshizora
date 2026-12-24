@@ -21,6 +21,11 @@ pub fn graph_path(data_dir: &Path, id: &str) -> PathBuf {
     data_dir.join("graphs").join(format!("{id}.json"))
 }
 
+/// There while a rebuild runs that a start had to begin again.
+pub fn cut_off_path(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join("graphs").join(format!("{id}.cut-off"))
+}
+
 /// `<data_dir>/stats/<project>.json`.
 pub fn stats_path(data_dir: &Path, project: &str) -> PathBuf {
     data_dir.join("stats").join(format!("{project}.json"))
@@ -61,6 +66,7 @@ pub fn read_registry(data_dir: &Path, now_unix_secs: u64) -> anyhow::Result<Vec<
 pub fn delete_files(data_dir: &Path, id: &str, clone: bool) {
     remove_with_siblings(&graph_path(data_dir, id));
     remove_with_siblings(&stats_path(data_dir, id));
+    let _ = std::fs::remove_file(cut_off_path(data_dir, id));
     if clone {
         let _ = std::fs::remove_dir_all(repo_dir(data_dir, id));
     }

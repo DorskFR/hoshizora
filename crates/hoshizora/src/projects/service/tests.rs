@@ -587,18 +587,25 @@ async fn seen_version_moves_an_unpinned_project_to_its_tag() {
     let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 
-/// A second start on the data of `state`, whose clones wait for the caller to let them go.
-fn restarted(
+/// A second start on the data of `state`.
+fn restarted_with(
     state: &AppState<crate::graph::GraphIndex>,
+    remote: Arc<dyn Remote>,
 ) -> Arc<AppState<crate::graph::GraphIndex>> {
     AppState::with_remote(
         state.data_dir.clone(),
         in_process(|_| Ok(Graph::default())),
         RuntimeConfig::default(),
         GitOptions::default(),
-        FakeRemote::new(&[]),
+        remote,
         fake_clock(),
     )
+}
+
+fn restarted(
+    state: &AppState<crate::graph::GraphIndex>,
+) -> Arc<AppState<crate::graph::GraphIndex>> {
+    restarted_with(state, FakeRemote::new(&[]))
 }
 
 fn set_indexer(state: &AppState<crate::graph::GraphIndex>, id: &str, indexer: &str) {
@@ -658,6 +665,99 @@ async fn a_rebuild_cut_off_by_a_stop_is_done_after_the_start() {
     assert_eq!(rebuilt, [false, false, true, true, true], "{ids:?}");
     drop(cloning);
     settle(&next).await;
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn a_rebuild_cut_off_twice_is_not_begun_a_third_time() {
+    let state = fake_state(FakeRemote::new(&[]));
+    let p = ready_git(&state, "file:///nowhere/c/heavy", None, "abc");
+    set_indexer(&state, &p.id, hoshizora_core::INDEXER_VERSION);
+    state.write().last_mut().unwrap().project.status = ProjectStatus::Indexing;
+    state.persist();
+
+    let second = restarted(&state);
+    let _never_ends = second.clone_slot.lock().await;
+    second.restore().unwrap();
+    assert!(busy(second.get(&p.id).unwrap().status));
+
+    let third = restarted(&state);
+    third.restore().unwrap();
+    let given_up = third.get(&p.id).unwrap();
+    assert_eq!(given_up.status, ProjectStatus::Failed);
+    assert_eq!(
+        given_up.error.as_deref(),
+        Some("the rebuild was cut off twice")
+    );
+    assert!(
+        third.project_state(Some(&p.id)).is_ok(),
+        "the old map stays"
+    );
+
+    third.reindex(&p.id).unwrap();
+    settle(&third).await;
+    assert_ne!(
+        third.get(&p.id).unwrap().error.as_deref(),
+        Some("the rebuild was cut off twice")
+    );
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn a_failure_and_an_unfollowed_version_outlive_a_restart() {
+    let state = fake_state(FakeRemote::new(&[]));
+    let failed = ready_git(&state, "file:///nowhere/o/failed", None, "abc");
+    let behind = ready_git(&state, "file:///nowhere/o/behind", None, "abc");
+    for p in [&failed, &behind] {
+        set_indexer(&state, &p.id, hoshizora_core::INDEXER_VERSION);
+    }
+    {
+        let mut projects = state.write();
+        projects[0].project.status = ProjectStatus::Failed;
+        projects[0].project.error = Some("no such ref".into());
+        projects[1].project.tracked_ref = Some("v1.0.0".into());
+        projects[1].project.indexed_ref = Some("v1.0.0".into());
+        projects[1].project.seen_version = Some("2.0.0".into());
+    }
+    state.persist();
+
+    let remote = FakeRemote::new(&[("v2.0.0", "t2")]);
+    let next = restarted_with(&state, remote);
+    next.restore().unwrap();
+    let shown = next.get(&failed.id).unwrap();
+    assert_eq!(
+        (shown.status, shown.error.as_deref()),
+        (ProjectStatus::Failed, Some("no such ref"))
+    );
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        next.wait_until(|list| list[1].tracked_ref.as_deref() == Some("v2.0.0")),
+    )
+    .await
+    .expect("the version seen before the stop was forgotten");
+    settle(&next).await;
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn a_check_that_failed_is_made_again_with_the_periodic_one() {
+    let remote = FakeRemote::new(&[]);
+    let state = fake_state(Arc::clone(&remote));
+    let p = ready_git(&state, "file:///nowhere/o/offline", None, "abc");
+    state.note_version(&p.id, "1.2.0");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !state.recheck.lock().unwrap().contains(&p.id) || remote.calls() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(state.refresh_slot.lock().await);
+    })
+    .await
+    .unwrap();
+    remote.set("v1.2.0", "t1");
+    state.refresh_all().await;
+    let followed = state.get(&p.id).unwrap().tracked_ref;
+    assert_eq!(followed.as_deref(), Some("v1.2.0"));
+    settle(&state).await;
     let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 

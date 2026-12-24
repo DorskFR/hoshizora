@@ -22,7 +22,7 @@ use tokio::sync::watch;
 
 use super::data::{
     ProjectSpec, Refresh, busy, compare_versions, followed_ref, initial_status, parse_version,
-    path_slug, transient_failure, version_tags,
+    path_slug, transient_failure, version_tags, version_unfollowed,
 };
 use super::resource;
 use crate::disk::{LimitExceeded, dir_size, disk_space};
@@ -93,7 +93,8 @@ pub struct AppState<Q: GraphQueries> {
     refresh_slot: tokio::sync::Mutex<()>,
     /// Projects with a queued check for a new version that has not started yet.
     version_checks: Mutex<HashSet<String>>,
-    /// Projects a check found busy: checked again when their job ends.
+    /// Projects a check found busy, checked again when their job ends, and those whose check
+    /// failed, checked again with the next periodic one.
     recheck: Mutex<HashSet<String>>,
     save_queued: AtomicBool,
     /// Projects whose spans are being dropped because they are not ready.
@@ -288,7 +289,9 @@ impl<Q: GraphQueries> AppState<Q> {
     }
 
     /// Reads `projects.json`; projects with a graph on disk are loaded, the rest are rebuilt in
-    /// the background, as is one whose last rebuild did not end or built another ref. No rebuild
+    /// the background, as is one whose last rebuild did not end or built another ref; one that did
+    /// not end twice in a row is left failed on its old graph, as it may be what stops the
+    /// process. A version seen but not followed yet is looked up again. No rebuild
     /// starts, and so nothing is saved, before every project is registered. An unparsable file is
     /// moved aside and nothing is restored. Returns the number of restored projects.
     pub fn restore(self: &Arc<Self>) -> anyhow::Result<usize> {
@@ -296,8 +299,13 @@ impl<Q: GraphQueries> AppState<Q> {
         let count = projects.len();
         let mut outdated = Vec::new();
         let mut missing = Vec::new();
+        let mut unfollowed = Vec::new();
         for mut project in projects {
             let graph_path = self.graph_path(&project.id);
+            let cut_off = resource::cut_off_path(&self.data_dir, &project.id);
+            if version_unfollowed(&project) {
+                unfollowed.push(project.id.clone());
+            }
             let root = self.root_of(&project);
             let root_required = matches!(project.source, ProjectSource::Path { .. });
             let loaded = (graph_path.exists() && (!root_required || root.exists()))
@@ -305,9 +313,17 @@ impl<Q: GraphQueries> AppState<Q> {
                 .flatten();
             match loaded {
                 Some(graph) => {
-                    let reason = if graph.meta.indexer != hoshizora_core::INDEXER_VERSION {
+                    let again = busy(project.status) && cut_off.exists();
+                    let reason = if again {
+                        project.status = ProjectStatus::Failed;
+                        project.error = Some("the rebuild was cut off twice".into());
+                        None
+                    } else if graph.meta.indexer != hoshizora_core::INDEXER_VERSION {
                         Some("graph built by another hoshizora version")
                     } else if busy(project.status) {
+                        if let Err(e) = std::fs::write(&cut_off, "") {
+                            tracing::warn!(error = %e, "writing {}", cut_off.display());
+                        }
                         Some("the last rebuild did not end")
                     } else if followed_ref(&project)
                         .is_some_and(|r| project.indexed_ref.as_deref().is_some_and(|i| i != r))
@@ -316,8 +332,10 @@ impl<Q: GraphQueries> AppState<Q> {
                     } else {
                         None
                     };
-                    project.status = ProjectStatus::Ready;
-                    project.error = None;
+                    if reason.is_some() || project.status != ProjectStatus::Failed {
+                        project.status = ProjectStatus::Ready;
+                        project.error = None;
+                    }
                     let state = ProjectState::new(
                         Q::from_graph(graph),
                         root,
@@ -350,6 +368,9 @@ impl<Q: GraphQueries> AppState<Q> {
         }
         for id in missing {
             self.spawn_job(id);
+        }
+        for id in unfollowed {
+            self.queue_version_check(&id);
         }
         Ok(count)
     }
@@ -609,6 +630,7 @@ impl<Q: GraphQueries> AppState<Q> {
                 .remove(&id);
             if let Err(e) = state.check_remote(&id).await {
                 tracing::warn!(project = id, error = %e, "checking remote for new version");
+                state.note_recheck(&id);
             }
             drop(slot);
         });
@@ -766,16 +788,28 @@ impl<Q: GraphQueries> AppState<Q> {
     }
 
     pub async fn refresh_all(self: &Arc<Self>) {
+        let rechecks = self
+            .recheck
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let ids: Vec<String> = self
             .read()
             .iter()
             .filter(|e| matches!(e.project.source, ProjectSource::Git { .. }))
-            .filter(|e| e.project.auto_refresh || transient_failure(&e.project))
+            .filter(|e| {
+                e.project.auto_refresh
+                    || transient_failure(&e.project)
+                    || rechecks.contains(&e.project.id)
+            })
             .map(|e| e.project.id.clone())
             .collect();
         for id in ids {
             if let Err(e) = self.refresh_project(&id).await {
                 tracing::warn!(project = id, error = %e, "checking remote");
+                if rechecks.contains(&id) {
+                    self.note_recheck(&id);
+                }
             }
         }
     }
@@ -971,6 +1005,7 @@ impl<Q: GraphQueries> AppState<Q> {
                     state.set_status(&id, ProjectStatus::Failed, Some(e.to_string()));
                 }
             }
+            let _ = std::fs::remove_file(resource::cut_off_path(&state.data_dir, &id));
             if state.take_recheck(&id) {
                 state.queue_version_check(&id);
             }
