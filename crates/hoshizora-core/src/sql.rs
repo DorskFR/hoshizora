@@ -79,13 +79,17 @@ pub fn analyse(sql: &str) -> Option<SqlFacts> {
         .collect();
     let mut aliases: Vec<(String, String)> = Vec::new();
     let mut current: Option<String> = None;
+    // Set by `DELETE` until the `FROM` that names its table.
+    let mut deleting = false;
     let mut i = 0;
     while i < tokens.len() {
         let upper = tokens[i].to_ascii_uppercase();
         let next = tokens.get(i + 1).map(|t| t.as_str());
         let after = tokens.get(i + 2).map(|t| t.as_str());
         match upper.as_str() {
+            "DELETE" => deleting = true,
             "FROM" | "JOIN" => {
+                let is_delete = upper == "FROM" && std::mem::take(&mut deleting);
                 let next = if next.is_some_and(|t| t.eq_ignore_ascii_case("ONLY")) {
                     i += 1;
                     tokens.get(i + 1).map(|t| t.as_str())
@@ -97,7 +101,6 @@ pub fn analyse(sql: &str) -> Option<SqlFacts> {
                     && let Some(name) = table_name(next)
                     && !ctes.contains(&name)
                 {
-                    let is_delete = statement == "DELETE" && upper == "FROM";
                     push(
                         if is_delete {
                             &mut facts.deletes
@@ -165,9 +168,11 @@ pub fn analyse(sql: &str) -> Option<SqlFacts> {
         }
         i += 1;
     }
-    let only = (facts.reads.len() + facts.writes.len() + facts.deletes.len() == 1)
-        .then(|| facts.changed().chain(&facts.reads).next().cloned())
-        .flatten();
+    let only = {
+        let mut tables = facts.changed().chain(&facts.reads);
+        let first = tables.next().cloned();
+        first.filter(|name| tables.all(|t| t == name))
+    };
     conditions(&tokens, &aliases, only.as_deref(), &mut facts.conditions);
     Some(facts)
 }
@@ -599,6 +604,35 @@ mod tests {
         assert_eq!(f.writes, vec!["users"]);
         assert_eq!(f.kind(), EffectKind::DbWrite);
         assert!(analyse("http://x").is_none());
+    }
+
+    #[test]
+    fn deletes_in_with_and_reads_in_a_deletes_subquery() {
+        let f = analyse(
+            "WITH gone AS (DELETE FROM files f WHERE f.path = $1 \
+             AND NOT EXISTS (SELECT 1 FROM file_links fl WHERE fl.file_id = f.id) RETURNING f.id), \
+             dropped AS (DELETE FROM matches m USING gone WHERE m.subject_id = gone.id) \
+             SELECT COUNT(*) FROM gone",
+        )
+        .unwrap();
+        assert_eq!(f.deletes, vec!["files", "matches"]);
+        assert_eq!(f.reads, vec!["file_links"]);
+        assert_eq!(f.kind(), EffectKind::DbDelete);
+
+        let f = analyse(
+            "DELETE FROM accounts a WHERE NOT EXISTS (SELECT 1 FROM account_providers p WHERE p.account_id = a.id)",
+        )
+        .unwrap();
+        assert_eq!(f.deletes, vec!["accounts"]);
+        assert_eq!(f.reads, vec!["account_providers"]);
+
+        let f = analyse(
+            "DELETE FROM jobs WHERE status = 'done' AND id IN (SELECT id FROM jobs LIMIT 10)",
+        )
+        .unwrap();
+        assert_eq!(f.deletes, vec!["jobs"]);
+        assert_eq!(f.reads, vec!["jobs"]);
+        assert_eq!(f.conditions, vec![lit("jobs", "status", "done")]);
     }
 
     #[test]

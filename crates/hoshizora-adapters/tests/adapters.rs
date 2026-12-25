@@ -632,6 +632,44 @@ fn go_http_handler() {
 }
 
 #[test]
+fn source_folders_named_like_build_output_are_indexed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let write = |rel: &str, content: &str| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    write("src/lib.rs", "mod build;\npub fn go() { build::run(); }\n");
+    write("src/build/mod.rs", "pub fn run() {}\n");
+    write("target/debug/gen.rs", "fn gen() {}\n");
+    write("web/package.json", "{\"name\": \"web\"}\n");
+    write(
+        "web/src/lib/build/chunks.ts",
+        "export function chunk() {}\n",
+    );
+    write("web/build/app.js", "function app() {}\n");
+    write("web/dist/app.js", "function app() {}\n");
+    write("go/go.mod", "module example.com/svc\n\ngo 1.22\n");
+    write("go/vendor/dep/dep.go", "package dep\n\nfunc Dep() {}\n");
+
+    let facts = index_tree(root).unwrap();
+    let paths: Vec<&str> = facts.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "src/build/mod.rs",
+            "src/lib.rs",
+            "web/src/lib/build/chunks.ts"
+        ]
+    );
+}
+
+#[test]
 fn index_tree_walks_and_resolves_modules() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1002,6 +1040,17 @@ fn rust_domains_and_discriminations() {
     assert_eq!(s.handled, vec!["x", "y"]);
     assert_eq!(s.domain_hint, None);
     assert_eq!(s.default, DefaultKind::ReturnsEmpty);
+}
+
+#[test]
+fn long_non_ascii_match_subject_is_cut_between_characters() {
+    // `f("` and 76 letters are 79 bytes, so byte 80 falls inside the first character after them.
+    let kept = format!("f(\"{}", "a".repeat(76));
+    let src = format!(
+        "fn pick() -> u8 {{\n    match {kept}星空\") {{\n        \"a\" => 1,\n        _ => 2,\n    }}\n}}\n"
+    );
+    let facts = RustAdapter.parse("src/a.rs", &src, "crate").unwrap();
+    assert_eq!(site(&facts, "pick").subject, kept);
 }
 
 #[test]

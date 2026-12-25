@@ -188,7 +188,10 @@ pub fn runtime_insights(
         now_unix_nanos.saturating_sub(t) >= config.never_observed_after_secs * 1_000_000_000
     });
     if old_enough {
-        let observed: HashSet<&NodeId> = stats.observed_nodes().collect();
+        let mut observed: HashSet<NodeId> = stats.observed_nodes().cloned().collect();
+        // A server span joins its route, so a handler without a span of its own is only seen there.
+        let handlers: Vec<NodeId> = observed.iter().flat_map(|n| lookup.handlers(n)).collect();
+        observed.extend(handlers);
         for node in lookup.nodes() {
             if node.kind == NodeKind::Function
                 && matches!(
@@ -479,6 +482,7 @@ mod tests {
                 node("host:api", NodeKind::Host, None, None),
                 node("table:t", NodeKind::Table, None, None),
             ],
+            handles: vec![],
         }
     }
 
@@ -737,6 +741,43 @@ mod tests {
                 observed_calls_per_parent: Some(5.0),
             }]
         );
+    }
+
+    #[test]
+    fn handlers_of_an_observed_route_are_observed() {
+        let mut graph = lookup();
+        for (route, handler) in [
+            ("route:GET /a", "fn:a.rs#served"),
+            ("route:POST /a", "fn:a.rs#unused"),
+        ] {
+            let mut f = node(handler, NodeKind::Function, Some("a.rs"), None);
+            f.entrypoint = Some(EntrypointKind::HttpHandler);
+            graph.nodes.push(f);
+            graph.nodes.push(node(route, NodeKind::Route, None, None));
+            graph.handles.push((route.into(), handler.into()));
+        }
+        let mut rt = Runtime::new(RuntimeConfig::default(), graph);
+        rt.ingest(
+            vec![s(
+                "t",
+                "p",
+                None,
+                SpanKind::Server,
+                0,
+                MS,
+                &[("http.route", "/a"), ("http.request.method", "GET")],
+            )],
+            0,
+        );
+        let never: Vec<NodeId> = rt
+            .insights(120 * 1_000_000_000, &[])
+            .into_iter()
+            .filter_map(|i| match i {
+                Insight::NeverObserved { node } => Some(node),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(never, ["fn:a.rs#never", "fn:a.rs#unused"]);
     }
 
     #[test]

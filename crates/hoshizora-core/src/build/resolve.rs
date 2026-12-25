@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use hoshizora_model::{
-    CallSite, Confidence, Edge, EdgeKind, FileFacts, Language, NodeKind, SymbolKind,
+    CallArgs, CallSite, Confidence, Edge, EdgeKind, FileFacts, Language, NodeKind, SymbolKind,
 };
 
 use super::analysis::is_test_file;
@@ -835,6 +835,7 @@ pub(crate) fn resolve_ref(ctx: &mut Ctx, f: usize, path: &str) -> Vec<usize> {
         concurrent: false,
         on_part: false,
         guards: vec![],
+        args: CallArgs::default(),
     };
     let mut receiver_type = None;
     resolve_targets(ctx, f, &call, &mut receiver_type, true)

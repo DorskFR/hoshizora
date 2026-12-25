@@ -171,6 +171,18 @@ pub struct ImpactEntry {
     pub path: Vec<String>,
 }
 
+/// Refuses two graphs of one directory that is still there. Function bodies are read from the
+/// recorded root, which holds one revision: both sides would show the same text.
+pub fn check_roots(base: &Index, head: &Index) -> anyhow::Result<()> {
+    let root = &base.graph.meta.root;
+    anyhow::ensure!(
+        *root != head.graph.meta.root || !Path::new(root).exists(),
+        "both graphs were built from {root}, which holds only one of the two revisions; \
+         index each revision in a directory of its own (`git worktree add`)"
+    );
+    Ok(())
+}
+
 pub fn diff(base: &Index, head: &Index) -> DiffReport {
     let mut base_src = Sources::new(&base.graph.meta.root);
     let mut head_src = Sources::new(&head.graph.meta.root);

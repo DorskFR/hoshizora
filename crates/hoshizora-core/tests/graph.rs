@@ -2,8 +2,8 @@ use std::path::Path;
 
 use hoshizora_core::{Index, Packs, build_graph};
 use hoshizora_model::{
-    Body, CallSite, EdgeKind, EffectKind, EntrypointKind, FileFacts, Import, Insight, Language,
-    NodeKind, Span, Symbol, SymbolKind, Visibility,
+    Body, CallArgs, CallSite, EdgeKind, EffectKind, EntrypointKind, FileFacts, Import, Insight,
+    Language, NodeKind, Span, Symbol, SymbolKind, Visibility,
 };
 
 fn call(callee: &str, line: u32) -> CallSite {
@@ -30,6 +30,7 @@ fn call(callee: &str, line: u32) -> CallSite {
         concurrent: false,
         on_part: false,
         guards: vec![],
+        args: CallArgs::default(),
     }
 }
 

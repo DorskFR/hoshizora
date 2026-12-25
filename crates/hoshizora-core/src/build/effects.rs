@@ -6,6 +6,7 @@ use hoshizora_model::{
     CallSite, Confidence, Edge, EdgeKind, Effect, EffectKind, Language, NodeKind,
 };
 
+use super::mounts::Mounts;
 use super::resolve::{callee_segments, resolve_call};
 use super::{Ctx, SqlSite};
 use crate::packs::{EffectRule, RouteStyle, RuleKind, Target};
@@ -339,12 +340,12 @@ fn attribute_routes(ctx: &mut Ctx) {
 }
 
 fn builder_routes(ctx: &mut Ctx) {
+    let mut registrations: Vec<Registration> = Vec::new();
     for f in 0..ctx.fns.len() {
         let sym = ctx.symbol(f);
         let Some(body) = &sym.body else { continue };
         let fi = ctx.fns[f].file;
         let language = ctx.files[fi].language;
-        let mut registrations: Vec<(Vec<String>, String, Vec<usize>, bool)> = Vec::new();
         for (ci, call) in body.calls.iter().enumerate() {
             let Some(path) = call.string_args.iter().find(|s| s.starts_with('/')) else {
                 continue;
@@ -387,18 +388,27 @@ fn builder_routes(ctx: &mut Ctx) {
                 .min()
                 .unwrap_or(u32::MAX)
                 .min(call.line + REGISTRATION_WINDOW);
-            let same_line: Vec<(usize, &CallSite)> = body
+            // Verbs written in the call's own arguments settle where the registration ends.
+            let own_verbs = body.calls.iter().any(|c| is_verb(c) && c.is_inside(call));
+            let same_line: Vec<&CallSite> = body
                 .calls
                 .iter()
                 .enumerate()
-                .filter(|(j, c)| *j != ci && c.line >= call.line && c.line < window_end)
+                .filter(|(j, _)| *j != ci)
+                .map(|(_, c)| c)
+                .filter(|c| {
+                    if own_verbs {
+                        c.is_inside(call)
+                    } else {
+                        c.line >= call.line && c.line < window_end
+                    }
+                })
                 .collect();
+            let verbs: Vec<&CallSite> = same_line.iter().copied().filter(|c| is_verb(c)).collect();
             // `r.add("/x", post(handler))`: a method router built alongside marks a
             // registration even when the registering call is a project-specific wrapper.
             let method_router = method_from_name(&call.name).is_none()
-                && same_line
-                    .iter()
-                    .any(|(_, c)| c.receiver.is_none() && method_from_name(&c.name).is_some());
+                && verbs.iter().any(|c| c.receiver.is_none());
             let Some(default_method) = rule
                 .map(|r| r.method.clone())
                 .or_else(|| method_router.then_some(None))
@@ -409,31 +419,39 @@ fn builder_routes(ctx: &mut Ctx) {
                 .last()
                 .cloned()
                 .unwrap_or_default();
-            let mut methods: Vec<String> = method_from_name(&last)
-                .map(|m| vec![m.to_owned()])
-                .unwrap_or_default();
-            if methods.is_empty() {
-                for (_, c) in &same_line {
-                    if let Some(m) = method_from_name(&c.name)
-                        && !methods.iter().any(|x| x == m)
-                    {
-                        methods.push(m.to_owned());
-                    }
-                }
-            }
-            if methods.is_empty() {
-                methods.push(default_method.unwrap_or_else(|| "ANY".to_owned()));
-            }
-            let mut handlers = Vec::new();
-            for (_, c) in &same_line {
-                if method_from_name(&c.name).is_some() || c.in_closure {
+            let mut handlers: Vec<(&CallSite, usize)> = Vec::new();
+            for c in same_line.iter().copied() {
+                if is_verb(c) || c.in_closure {
                     continue;
                 }
                 for (t, _) in resolve_call(ctx, f, c) {
                     // axum handlers are async; sync calls alongside (`body_limit()`) are config.
                     let plausible = language != Language::Rust || ctx.symbol(t).is_async;
-                    if t != f && plausible && !handlers.contains(&t) {
-                        handlers.push(t);
+                    if t != f && plausible {
+                        handlers.push((c, t));
+                    }
+                }
+            }
+            let all: Vec<usize> = handlers.iter().map(|(_, t)| *t).collect();
+            let mut methods: Vec<(String, Vec<usize>)> = Vec::new();
+            if let Some(m) = method_from_name(&last) {
+                methods.push((m.to_owned(), all));
+            } else if verbs.is_empty() {
+                methods.push((default_method.unwrap_or_else(|| "ANY".to_owned()), all));
+            } else {
+                for verb in &verbs {
+                    let Some(m) = method_from_name(&verb.name) else {
+                        continue;
+                    };
+                    // `get(list).post(create)`: a handler in the arguments of one verb is not
+                    // the others'; one written outside all of them could be any verb's.
+                    let own = handlers
+                        .iter()
+                        .filter(|(c, _)| c.is_inside(verb) || !verbs.iter().any(|v| c.is_inside(v)))
+                        .map(|(_, t)| *t);
+                    match methods.iter_mut().find(|(name, _)| name == m) {
+                        Some((_, known)) => known.extend(own),
+                        None => methods.push((m.to_owned(), own.collect())),
                     }
                 }
             }
@@ -449,26 +467,67 @@ fn builder_routes(ctx: &mut Ctx) {
                     .calls
                     .iter()
                     .any(|c| c.in_closure && c.line >= call.line && c.line < end);
-            registrations.push((methods, path.clone(), handlers, inline));
-        }
-        for (methods, path, handlers, inline) in registrations {
-            for method in methods {
-                let route = route_node(ctx, &method, &path);
-                if handlers.is_empty() {
-                    if inline {
-                        let node = ctx.fns[f].node;
-                        ctx.simple_edge(route, node, EdgeKind::Handles, Confidence::Heuristic);
-                    } else {
-                        ctx.count("routes registered without a resolvable handler");
-                    }
-                }
-                for &h in &handlers {
-                    let node = ctx.fns[h].node;
-                    ctx.simple_edge(route, node, EdgeKind::Handles, Confidence::Name);
-                }
-            }
+            registrations.push(Registration {
+                function: f,
+                call: ci,
+                path: path.clone(),
+                methods,
+                inline,
+            });
         }
     }
+
+    let mut mounts = Mounts::new(ctx);
+    let (nests, routes): (Vec<_>, Vec<_>) = registrations
+        .into_iter()
+        .partition(|r| mounts.is_nest(ctx, r.function, r.call));
+    for r in &routes {
+        for prefix in mounts.prefixes(ctx, r.function, r.call) {
+            register(ctx, r, &prefix);
+        }
+    }
+    // A nest whose router was not found keeps a route of its own, so the path is not lost.
+    for r in &nests {
+        if mounts.placed(r.function, r.call) {
+            continue;
+        }
+        for prefix in mounts.prefixes(ctx, r.function, r.call) {
+            register(ctx, r, &prefix);
+        }
+    }
+}
+
+struct Registration {
+    function: usize,
+    call: usize,
+    path: String,
+    /// Method → handlers.
+    methods: Vec<(String, Vec<usize>)>,
+    /// The handler is a closure in the registering function.
+    inline: bool,
+}
+
+fn register(ctx: &mut Ctx, r: &Registration, prefix: &str) {
+    for (method, handlers) in &r.methods {
+        let route = route_node(ctx, method, &format!("{prefix}{}", r.path));
+        if handlers.is_empty() {
+            if r.inline {
+                let node = ctx.fns[r.function].node;
+                ctx.simple_edge(route, node, EdgeKind::Handles, Confidence::Heuristic);
+            } else {
+                ctx.count("routes registered without a resolvable handler");
+            }
+        }
+        for &h in handlers {
+            let node = ctx.fns[h].node;
+            ctx.simple_edge(route, node, EdgeKind::Handles, Confidence::Name);
+        }
+    }
+}
+
+/// `get(..)`, `.post(..)`; a function of that name passed as a value (`erase(delete)`) is not.
+fn is_verb(call: &CallSite) -> bool {
+    !call.reference && method_from_name(&call.name).is_some()
 }
 
 /// Lines a route registration's arguments may span.
@@ -1004,6 +1063,8 @@ fn wrapper_requests(ctx: &mut Ctx, routes: &[RouteRef], mut wrappers: HashMap<us
 
 #[cfg(test)]
 mod tests {
+    use hoshizora_model::CallArgs;
+
     use super::*;
 
     fn call(callee: &str, args: &[&str]) -> CallSite {
@@ -1029,6 +1090,7 @@ mod tests {
             concurrent: false,
             on_part: false,
             guards: vec![],
+            args: CallArgs::default(),
         }
     }
 

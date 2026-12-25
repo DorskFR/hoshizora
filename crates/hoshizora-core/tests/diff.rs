@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use hoshizora_core::{Index, Packs, diff};
+use hoshizora_core::{Index, Packs, check_roots, diff};
 use hoshizora_model::{DefaultKind, Insight};
 
 struct Tree {
@@ -321,6 +321,26 @@ fn graph_files_are_accepted_as_inputs() {
     );
     assert_eq!(from_files, diff(&base.index(), &head.index()));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn two_graphs_of_one_checkout_are_refused() {
+    let tree = Tree::new("one-root");
+    tree.write("src/lib.rs", "pub fn over(n: i32) -> bool { n > 1 }\n");
+    let base = tree.index();
+    tree.write("src/lib.rs", "pub fn over(n: i32) -> bool { n > 9 }\n");
+    let head = tree.index();
+    let error = check_roots(&base, &head).unwrap_err().to_string();
+    assert!(error.contains("a directory of its own"), "{error}");
+
+    let other = Tree::new("other-root");
+    other.write("src/lib.rs", "pub fn over(n: i32) -> bool { n > 1 }\n");
+    let base = other.index();
+    check_roots(&base, &head).unwrap();
+    assert_eq!(
+        diff(&base, &head).functions.modified,
+        ["fn:src/lib.rs#over"]
+    );
 }
 
 const STATUS_BASE: &str = "export type Status = 'active' | 'paused';\n";

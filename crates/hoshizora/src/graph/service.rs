@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use hoshizora_core::{Index, InsightOptions};
 use hoshizora_model::api::{Impact, SearchHit, StatesReport, Story, Subgraph};
-use hoshizora_model::{Edge, EdgeKind, EffectKind, Graph, Insight, Node};
+use hoshizora_model::{Edge, EdgeKind, EffectKind, Graph, Insight, Node, NodeId};
 use hoshizora_runtime::NodeLookup;
 
 pub trait GraphQueries: NodeLookup + 'static {
@@ -57,6 +57,14 @@ impl NodeLookup for GraphIndex {
     }
     fn nodes(&self) -> &[Node] {
         &self.0.graph().nodes
+    }
+    fn handlers(&self, route: &str) -> Vec<NodeId> {
+        self.0
+            .outgoing(route)
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::Handles)
+            .map(|e| e.to.clone())
+            .collect()
     }
 }
 
