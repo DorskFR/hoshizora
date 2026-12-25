@@ -18,7 +18,8 @@ hoshizora coverage --cases cases.json                          # score diffs aga
 
 ## diff
 
-`diff` takes two source trees or graph files and prints:
+`diff` takes two source trees or graph files, each built in a directory of its own: function
+bodies are read from there, so two graphs of one checkout are refused. It prints:
 
 - which functions were added, removed, modified (by body text, never by line numbers) or moved
   (same body elsewhere, or same name when unambiguous; `modified: true` when the body changed too);

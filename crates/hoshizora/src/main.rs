@@ -319,6 +319,7 @@ fn cmd_diff(
     let started = Instant::now();
     let base = Index::new(load_or_build(base, packs)?);
     let head = Index::new(load_or_build(head, packs)?);
+    hoshizora_core::check_roots(&base, &head)?;
     let report = hoshizora_core::diff(&base, &head);
     let json = serde_json::to_string_pretty(&report)?;
     match output {
@@ -798,6 +799,7 @@ fn coverage_case(
         spec.head_graph.as_deref(),
         "head",
     )?);
+    hoshizora_core::check_roots(&base, &head)?;
     let report = hoshizora_core::diff(&base, &head);
     let needs_hunks = spec.locations.iter().any(|l| l.in_diff.is_none());
     let hunks = match (&spec.repo, &spec.base, &spec.head) {

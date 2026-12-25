@@ -11,7 +11,7 @@ pub mod store;
 
 use std::sync::Arc;
 
-use hoshizora_model::{Insight, LiveEvent, Node, NodeStats, RuntimeSpan};
+use hoshizora_model::{Insight, LiveEvent, Node, NodeId, NodeStats, RuntimeSpan};
 
 pub use config::RuntimeConfig;
 pub use join::JoinCache;
@@ -29,6 +29,10 @@ pub trait NodeLookup: Send + Sync {
     /// Functions whose qualified or short name equals `name`.
     fn functions_named(&self, name: &str) -> Vec<&Node>;
     fn nodes(&self) -> &[Node];
+    /// Functions the route node `route` hands its requests to.
+    fn handlers(&self, _route: &str) -> Vec<NodeId> {
+        Vec::new()
+    }
 }
 
 impl<T: NodeLookup + ?Sized> NodeLookup for Arc<T> {
@@ -46,6 +50,9 @@ impl<T: NodeLookup + ?Sized> NodeLookup for Arc<T> {
     }
     fn nodes(&self) -> &[Node] {
         (**self).nodes()
+    }
+    fn handlers(&self, route: &str) -> Vec<NodeId> {
+        (**self).handlers(route)
     }
 }
 

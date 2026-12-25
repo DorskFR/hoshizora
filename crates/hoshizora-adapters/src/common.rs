@@ -1,7 +1,7 @@
 //! Language-neutral tree walking shared by every adapter.
 
 use hoshizora_model::{
-    Body, CallSite, DefaultKind, Discrimination, Span, Symbol, SymbolKind, Visibility,
+    Body, CallArgs, CallSite, DefaultKind, Discrimination, Span, Symbol, SymbolKind, Visibility,
 };
 use regex::Regex;
 use std::collections::HashMap;
@@ -655,6 +655,11 @@ fn walk(
         call.mutates = flow.mutates.clone();
         call.per_item = per_item;
         call.guards = scope.guards.clone();
+        call.args.names = named_children(at)
+            .into_iter()
+            .filter(|a| spec.idents.contains(&a.kind()))
+            .map(|a| text(a, source).to_owned())
+            .collect();
         call.on_part = node
             .child_by_field_name("arguments")
             .and_then(|a| a.named_child(0))
@@ -673,6 +678,7 @@ fn walk(
                 c.binds = flow.binds.clone();
                 c.uses = flow.uses.clone();
                 c.mutates = flow.mutates.clone();
+                c.args = CallArgs::default();
                 out.calls.push(c);
             }
         }
@@ -1574,6 +1580,11 @@ fn site(
         concurrent: false,
         on_part: false,
         guards: vec![],
+        args: CallArgs {
+            start: node.start_byte() as u32,
+            end: node.end_byte() as u32,
+            names: vec![],
+        },
     }
 }
 
@@ -1919,7 +1930,7 @@ impl Sites {
             return;
         }
         let mut subject = cmp.subject;
-        subject.truncate(SWITCH_VALUE_SUBJECTS);
+        subject.truncate(subject.floor_char_boundary(SWITCH_VALUE_SUBJECTS));
         self.out.push(Discrimination {
             subject,
             domain_hint: cmp.hint,

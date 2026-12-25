@@ -558,6 +558,8 @@ pub(crate) mod tests {
 
     pub(crate) struct FakeLookup {
         pub nodes: Vec<Node>,
+        /// `(route, handler)`.
+        pub handles: Vec<(NodeId, NodeId)>,
     }
 
     impl NodeLookup for FakeLookup {
@@ -595,6 +597,13 @@ pub(crate) mod tests {
         }
         fn nodes(&self) -> &[Node] {
             &self.nodes
+        }
+        fn handlers(&self, route: &str) -> Vec<NodeId> {
+            self.handles
+                .iter()
+                .filter(|(r, _)| r == route)
+                .map(|(_, h)| h.clone())
+                .collect()
         }
     }
 
@@ -638,6 +647,7 @@ pub(crate) mod tests {
                 node("host:api.github.com", NodeKind::Host, None, None),
                 node("host:localhost", NodeKind::Host, None, None),
             ],
+            handles: vec![],
         }
     }
 
@@ -805,6 +815,7 @@ pub(crate) mod tests {
                     Some((1, 5)),
                 ),
             ],
+            handles: vec![],
         }
     }
 

@@ -1,6 +1,6 @@
 use hoshizora_model::{
-    CallSite, DefaultKind, Domain, DomainValue, FileFacts, Import, Language, Param, Symbol,
-    SymbolKind, Visibility,
+    CallArgs, CallSite, DefaultKind, Domain, DomainValue, FileFacts, Import, Language, Param,
+    Symbol, SymbolKind, Visibility,
 };
 use tree_sitter::Node;
 
@@ -237,6 +237,7 @@ fn message_sites(body: Node, source: &str) -> Vec<CallSite> {
         concurrent: false,
         on_part: false,
         guards: vec![],
+        args: CallArgs::default(),
     };
     while let Some(node) = pending.pop() {
         match node.kind() {

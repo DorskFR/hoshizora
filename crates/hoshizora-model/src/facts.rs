@@ -175,6 +175,17 @@ pub struct Body {
     pub refs: Vec<String>,
 }
 
+/// Where a call's argument list is written, and the plain variables in it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CallArgs {
+    /// Byte range of the list, parentheses included; of the name itself for a `reference`.
+    /// Both 0 when unknown (calls found inside a macro).
+    pub start: u32,
+    pub end: u32,
+    /// Arguments that are a bare variable: `app`, `state` in `limited(app, state, 3)`.
+    pub names: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CallSite {
     /// Callee as written, with whitespace removed: `sqlx::query`, `self.store.create`,
@@ -224,4 +235,13 @@ pub struct CallSite {
     /// Identifiers the conditions of the enclosing branches read (`if job.is_ok()` → `job`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guards: Vec<String>,
+    #[serde(default)]
+    pub args: CallArgs,
+}
+
+impl CallSite {
+    /// Written between the parentheses of `outer`. False when either place is unknown.
+    pub fn is_inside(&self, outer: &CallSite) -> bool {
+        outer.args.start < self.args.start && self.args.end <= outer.args.end
+    }
 }

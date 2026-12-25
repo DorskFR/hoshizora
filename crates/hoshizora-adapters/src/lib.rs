@@ -50,15 +50,16 @@ pub fn adapter_for(path: &Path) -> Option<&'static dyn Adapter> {
         .find(|a| a.extensions().contains(&ext))
 }
 
-const SKIP_DIRS: &[&str] = &[
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    "vendor",
-    ".git",
-    ".venv",
-    "__pycache__",
+const SKIP_DIRS: &[&str] = &["node_modules", ".git", ".venv", "__pycache__"];
+/// Written by build tools and package managers beside a manifest. Anywhere else (`src/build/`)
+/// the name is that of a source folder.
+const OUTPUT_DIRS: &[&str] = &["target", "dist", "build", "vendor"];
+const MANIFESTS: &[&str] = &[
+    "Cargo.toml",
+    "package.json",
+    "go.mod",
+    "pyproject.toml",
+    "setup.py",
 ];
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 /// Deeply nested expressions (long `+`/`||` chains) recurse once per level; default worker
@@ -70,6 +71,17 @@ pub struct IndexReport {
     pub facts: Vec<FileFacts>,
     /// `(relative path, error)` for files that could not be read or parsed.
     pub failures: Vec<(String, String)>,
+}
+
+fn skipped_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    SKIP_DIRS.contains(&name)
+        || (OUTPUT_DIRS.contains(&name)
+            && path
+                .parent()
+                .is_some_and(|dir| MANIFESTS.iter().any(|m| dir.join(m).is_file())))
 }
 
 /// Walks `root` (respecting .gitignore, skipping vendored/build dirs) and parses every supported file.
@@ -84,12 +96,7 @@ pub fn index_tree_report(root: &Path, max_files: Option<usize>) -> anyhow::Resul
     let mut files = Vec::new();
     let walker = ignore::WalkBuilder::new(&root)
         .require_git(false)
-        .filter_entry(|e| {
-            !(e.file_type().is_some_and(|t| t.is_dir())
-                && e.file_name()
-                    .to_str()
-                    .is_some_and(|n| SKIP_DIRS.contains(&n)))
-        })
+        .filter_entry(|e| !(e.file_type().is_some_and(|t| t.is_dir()) && skipped_dir(e.path())))
         .build();
     for entry in walker {
         let entry = entry?;
