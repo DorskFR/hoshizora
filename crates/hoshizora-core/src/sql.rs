@@ -602,6 +602,35 @@ mod tests {
     }
 
     #[test]
+    fn deletes_in_with_and_reads_in_a_deletes_subquery() {
+        let f = analyse(
+            "WITH gone AS (DELETE FROM files f WHERE f.path = $1 \
+             AND NOT EXISTS (SELECT 1 FROM file_links fl WHERE fl.file_id = f.id) RETURNING f.id), \
+             dropped AS (DELETE FROM matches m USING gone WHERE m.subject_id = gone.id) \
+             SELECT COUNT(*) FROM gone",
+        )
+        .unwrap();
+        assert_eq!(f.deletes, vec!["files", "matches"]);
+        assert_eq!(f.reads, vec!["file_links"]);
+        assert_eq!(f.kind(), EffectKind::DbDelete);
+
+        let f = analyse(
+            "DELETE FROM accounts a WHERE NOT EXISTS (SELECT 1 FROM account_providers p WHERE p.account_id = a.id)",
+        )
+        .unwrap();
+        assert_eq!(f.deletes, vec!["accounts"]);
+        assert_eq!(f.reads, vec!["account_providers"]);
+
+        let f = analyse(
+            "DELETE FROM jobs WHERE status = 'done' AND id IN (SELECT id FROM jobs LIMIT 10)",
+        )
+        .unwrap();
+        assert_eq!(f.deletes, vec!["jobs"]);
+        assert_eq!(f.reads, vec!["jobs"]);
+        assert_eq!(f.conditions, vec![lit("jobs", "status", "done")]);
+    }
+
+    #[test]
     fn skips_keywords_functions_ctes_and_system_tables() {
         let f = analyse(
             "WITH RECURSIVE tree AS (SELECT id FROM rooms WHERE parent IS NULL UNION ALL SELECT r.id FROM rooms r JOIN tree t ON r.parent = t.id) \
