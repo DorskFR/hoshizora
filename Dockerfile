@@ -14,7 +14,7 @@ COPY . .
 COPY --from=viewer /src/viewer/dist viewer/dist
 RUN cargo auditable build --release -p hoshizora
 
-FROM ghcr.io/dorskfr/base-alpine:3.24@sha256:362703c19ee8e3004e86b0d787dd333e590a4ec8bdf4301b8423a714a56e33a1
+FROM ghcr.io/dorskfr/base-alpine:3.24@sha256:6628d8c3807c8afc51743c942b2b61e8ee8e7113239457eff39a59754fc7e11d
 USER root
 RUN apk add --no-cache git \
     && git config --system --add safe.directory '*' \
