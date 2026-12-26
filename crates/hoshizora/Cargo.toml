@@ -17,7 +17,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 axum = { version = "0.8.9", features = ["json", "query", "tokio", "http1"] }
-tower-http = { version = "0.6.11", features = ["cors", "compression-gzip", "compression-br"] }
+tower-http = { version = "0.7.1", features = ["cors", "compression-gzip", "compression-br"] }
 tokio-stream = { version = "0.1.17", features = ["sync"] }
 futures = "0.3.31"
 kagi-owner = { git = "https://github.com/DorskFR/kagi", tag = "v0.8.0" }
