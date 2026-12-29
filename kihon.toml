@@ -1,0 +1,10 @@
+web = "viewer"
+commit = ["rust-format", "web-format", "design"]
+push = ["holes", "rust-format"]
+gate = ["cargo clippy --workspace --all-targets -- -D warnings", "cargo test --workspace", "cd viewer && npm run check && npm run lint && npm test"]
+gate-at-push = false
+
+[[run]]
+name = "viewer lint"
+on = "pre-push"
+command = "npm --prefix viewer run --silent lint"
